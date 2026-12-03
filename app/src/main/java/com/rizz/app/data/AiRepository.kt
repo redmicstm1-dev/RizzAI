@@ -22,11 +22,15 @@ data class ChatMessage(
     val tag: String? = null
 )
 
+data class DualTranslation(
+    val translatedInput: String,
+    val translatedOutput: String
+)
+
 enum class RizzVoice(
     val displayName: String,
     val subtitle: String,
     val geminiVoiceName: String,
-    val stylePrompt: String,
     val fallbackPitch: Float,
     val fallbackRate: Float
 ) {
@@ -34,15 +38,13 @@ enum class RizzVoice(
         displayName = "Flare",
         subtitle = "Bold • Warm • Magnetic",
         geminiVoiceName = "Orus",
-        stylePrompt = "Speak with warm confidence and smooth, engaging rhythm.",
-        fallbackPitch = 0.90f,
+        fallbackPitch = 0.92f,
         fallbackRate = 0.96f
     ),
     GLOW(
         displayName = "Glow",
         subtitle = "Velvet • Radiant • Intimate",
         geminiVoiceName = "Aoede",
-        stylePrompt = "Speak in a warm, expressive, and inviting tone.",
         fallbackPitch = 1.04f,
         fallbackRate = 0.95f
     ),
@@ -50,17 +52,15 @@ enum class RizzVoice(
         displayName = "Midnight",
         subtitle = "Deep • Calm • Commanding",
         geminiVoiceName = "Charon",
-        stylePrompt = "Speak in a deep, steady, unhurried tone.",
-        fallbackPitch = 0.82f,
-        fallbackRate = 0.92f
+        fallbackPitch = 0.84f,
+        fallbackRate = 0.93f
     ),
     SILK(
         displayName = "Silk",
         subtitle = "Soft • Breathy • Seductive",
         geminiVoiceName = "Enceladus",
-        stylePrompt = "Speak in a soft, smooth, relaxed tone.",
-        fallbackPitch = 0.88f,
-        fallbackRate = 0.93f
+        fallbackPitch = 0.90f,
+        fallbackRate = 0.94f
     )
 }
 
@@ -96,7 +96,16 @@ class AiRepository {
         history: List<ChatMessage>,
         mood: RizzMood
     ): Result<String> = withContext(Dispatchers.IO) {
-        val systemPrompt = RizzPersonaEngine.buildSystemPrompt(mood)
+        val basePrompt = RizzPersonaEngine.buildSystemPrompt(mood)
+        val systemPrompt = """
+            $basePrompt
+
+            STRICT OUTPUT RULE:
+            - Output ONLY ONE single, intentional, high-impact response.
+            - Never give options, numbered lists, alternatives, or explanations.
+            - Write one sharp, natural message ready to send immediately.
+        """.trimIndent()
+
         val boundedHistory = history.takeLast(6).map { msg ->
             msg.copy(
                 text = if (msg.text.length > 1800) {
@@ -112,7 +121,7 @@ class AiRepository {
         if (BuildConfig.GEMINI_API_KEY.isNotBlank()) {
             for (model in geminiTextModels) {
                 val res = callGeminiText(model, systemPrompt, boundedHistory)
-                if (res.isSuccess) return@withContext res
+                if (res.isSuccess) return@withContext Result.success(singleResponseOnly(res.getOrThrow()))
                 errors.add(res.exceptionOrNull()?.message ?: "$model failed")
             }
         } else {
@@ -122,12 +131,20 @@ class AiRepository {
         if (BuildConfig.GROQ_API_KEY.isNotBlank()) {
             for (model in groqModels) {
                 val groqResult = callGroq(model, systemPrompt, boundedHistory)
-                if (groqResult.isSuccess) return@withContext groqResult
+                if (groqResult.isSuccess) return@withContext Result.success(singleResponseOnly(groqResult.getOrThrow()))
                 errors.add(groqResult.exceptionOrNull()?.message ?: "$model failed")
             }
         }
 
         Result.failure(Exception("Signal dropped (${errors.joinToString(" | ")}). Tap again to retry."))
+    }
+
+    private fun singleResponseOnly(raw: String): String {
+        val trimmed = raw.trim()
+        val firstBlock = trimmed.split(Regex("\\n\\s*\\n")).firstOrNull()?.trim().orEmpty()
+        return firstBlock.ifEmpty { trimmed }
+            .replace(Regex("^(Option\\s*1[:.-]?|1\\.\\s*|Reply[:.-]?\\s*)", RegexOption.IGNORE_CASE), "")
+            .trim()
     }
 
     suspend fun translateText(
@@ -167,6 +184,31 @@ class AiRepository {
         Result.failure(Exception("Translation dropped (${errors.joinToString(" | ")})."))
     }
 
+    suspend fun translateBothSides(
+        receivedMessage: String,
+        generatedResponse: String,
+        language: RizzLanguage
+    ): Result<DualTranslation> = withContext(Dispatchers.IO) {
+        val translatedIn = translateText(receivedMessage, language)
+        if (translatedIn.isFailure) {
+            return@withContext Result.failure(
+                translatedIn.exceptionOrNull() ?: Exception("Input translation failed")
+            )
+        }
+        val translatedOut = translateText(generatedResponse, language)
+        if (translatedOut.isFailure) {
+            return@withContext Result.failure(
+                translatedOut.exceptionOrNull() ?: Exception("Output translation failed")
+            )
+        }
+        Result.success(
+            DualTranslation(
+                translatedInput = translatedIn.getOrThrow(),
+                translatedOutput = translatedOut.getOrThrow()
+            )
+        )
+    }
+
     suspend fun synthesizeGeminiSpeech(
         text: String,
         voice: RizzVoice
@@ -187,7 +229,6 @@ class AiRepository {
             return@withContext Result.failure(Exception("Empty speech text"))
         }
 
-        val promptText = "${voice.stylePrompt} Read aloud clearly: $cleanText"
         var lastError = "TTS failed"
 
         for (model in geminiTtsModels) {
@@ -198,7 +239,7 @@ class AiRepository {
                         JSONArray().put(
                             JSONObject().apply {
                                 put("role", "user")
-                                put("parts", JSONArray().put(JSONObject().put("text", promptText)))
+                                put("parts", JSONArray().put(JSONObject().put("text", cleanText)))
                             }
                         )
                     )
@@ -253,7 +294,7 @@ class AiRepository {
                         return@use
                     }
 
-                    val mimeType = inlineData.optString("mimeType", "audio/wav")
+                    val mimeType = inlineData.optString("mimeType", "audio/L16;rate=24000")
                     val base64Audio = inlineData.optString("data", "")
                     if (base64Audio.isBlank()) {
                         lastError = "$model empty audio data"
@@ -271,28 +312,24 @@ class AiRepository {
                         rawBytes[2] == 'F'.code.toByte() &&
                         rawBytes[3] == 'F'.code.toByte()
 
-                    val isEncodedAudio = hasRiffHeader ||
-                        mimeType.contains("wav", ignoreCase = true) ||
-                        mimeType.contains("mpeg", ignoreCase = true) ||
-                        mimeType.contains("mp3", ignoreCase = true) ||
-                        mimeType.contains("ogg", ignoreCase = true)
+                    val pcmBytes = if (hasRiffHeader && rawBytes.size > 44) {
+                        rawBytes.copyOfRange(44, rawBytes.size)
+                    } else {
+                        rawBytes
+                    }
 
                     val sampleRate = Regex("rate=(\\d+)")
                         .find(mimeType)?.groupValues?.getOrNull(1)?.toIntOrNull()
                         ?: 24000
 
-                    val playableBytes = if (isEncodedAudio) {
-                        rawBytes
-                    } else {
-                        pcmToWav(
-                            pcmData = rawBytes,
-                            sampleRate = sampleRate,
-                            channels = 1,
-                            bitsPerSample = 16
-                        )
-                    }
+                    val wavBytes = pcmToWav(
+                        pcmData = pcmBytes,
+                        sampleRate = sampleRate,
+                        channels = 1,
+                        bitsPerSample = 16
+                    )
 
-                    return@withContext Result.success(playableBytes)
+                    return@withContext Result.success(wavBytes)
                 }
             } catch (e: Exception) {
                 lastError = e.message ?: "$model exception"
