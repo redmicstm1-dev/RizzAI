@@ -1,5 +1,6 @@
 package com.rizz.app.service
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,10 +11,15 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -33,9 +39,11 @@ import com.rizz.app.data.SupportedLanguages
 import com.rizz.app.data.VoicePreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 class FloatingBubbleService : Service() {
 
@@ -46,10 +54,13 @@ class FloatingBubbleService : Service() {
     private lateinit var paramsBubble: WindowManager.LayoutParams
     private lateinit var paramsCard: WindowManager.LayoutParams
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val aiRepository = AiRepository()
     private lateinit var speechManager: SpeechManager
+
+    private var activeAiJob: Job? = null
     private var isExpanded = false
+    private var isSpeaking = false
     private var selectedLangIndex = 0
     private var selectedVoice = RizzVoice.FLARE
     private var lastDetectedClip: String = ""
@@ -65,23 +76,33 @@ class FloatingBubbleService : Service() {
         if (copied.isNotBlank() && copied != lastDetectedClip) {
             lastDetectedClip = copied
             inputBoxView?.setText(copied)
-            Toast.makeText(
-                this,
-                "Copied text detected",
-                Toast.LENGTH_SHORT
-            ).show()
+            Toast.makeText(this, "Copied text detected", Toast.LENGTH_SHORT).show()
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
+    }
+
     override fun onCreate() {
         super.onCreate()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            Log.w(TAG, "Overlay permission missing; stopping FloatingBubbleService.")
+            stopSelf()
+            return
+        }
+
         selectedVoice = VoicePreferences.getSavedVoice(this)
         val savedLang = VoicePreferences.getSavedLanguage(this)
-        selectedLangIndex = SupportedLanguages.ALL.indexOfFirst { it.name == savedLang.name }.coerceAtLeast(0)
+        selectedLangIndex = SupportedLanguages.ALL
+            .indexOfFirst { it.name == savedLang.name }
+            .coerceAtLeast(0)
 
         startForegroundNotification()
+
         speechManager = SpeechManager(this, aiRepository).apply {
             setVoice(selectedVoice)
         }
@@ -96,7 +117,12 @@ class FloatingBubbleService : Service() {
 
     private fun readLatestClipText(): String {
         return try {
-            clipboardManager.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().trim()
+            clipboardManager.primaryClip
+                ?.getItemAt(0)
+                ?.coerceToText(this)
+                ?.toString()
+                .orEmpty()
+                .trim()
         } catch (_: Exception) {
             ""
         }
@@ -104,54 +130,84 @@ class FloatingBubbleService : Service() {
 
     private fun startForegroundNotification() {
         val channelId = "rizz_bubble_channel"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 channelId,
                 "Rizz Floating Wingman",
                 NotificationManager.IMPORTANCE_LOW
             )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+            Notification.Builder(this, channelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
         }
-        val notification = Notification.Builder(this, channelId)
             .setContentTitle("Rizz is active")
             .setContentText("Tap your Melting Heart orb anytime for replies, translation & voice.")
             .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setOngoing(true)
             .build()
+
         startForeground(101, notification)
     }
 
     private fun overlayLayoutType(): Int =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        else
-            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
 
     private fun syncPersistedPrefsToUi() {
         selectedVoice = VoicePreferences.getSavedVoice(this)
         speechManager.setVoice(selectedVoice)
 
         val savedLang = VoicePreferences.getSavedLanguage(this)
-        selectedLangIndex = SupportedLanguages.ALL.indexOfFirst { it.name == savedLang.name }.coerceAtLeast(0)
+        selectedLangIndex = SupportedLanguages.ALL
+            .indexOfFirst { it.name == savedLang.name }
+            .coerceAtLeast(0)
 
         voicePillView?.text = "🎙️ ${selectedVoice.displayName}"
-        speakBtnView?.text = "🔊 ${selectedVoice.displayName}"
+        updateSpeakButtonUi()
         val currentLang = SupportedLanguages.ALL[selectedLangIndex]
         langCycleBtnView?.text = "🌍 Target Language: ${currentLang.flag} ${currentLang.name} (Tap to switch)"
     }
 
+    private fun updateSpeakButtonUi() {
+        speakBtnView?.text = if (isSpeaking) {
+            "⏹ Stop"
+        } else {
+            "🔊 ${selectedVoice.displayName}"
+        }
+    }
+
+    private fun isPlaceholderOrStatus(text: String): Boolean {
+        return text.isBlank() ||
+            text == DEFAULT_PROMPT_HINT ||
+            text.startsWith("Reading the room") ||
+            text.startsWith("Translating")
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
     private fun setupBubbleView() {
+        val dp = resources.displayMetrics.density
+        val sizePx = (62 * dp).toInt()
+        val screenWidth = resources.displayMetrics.widthPixels
+        val screenHeight = resources.displayMetrics.heightPixels
+
         val orb = ImageView(this).apply {
             setImageResource(R.drawable.ic_launcher_foreground)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(8, 8, 8, 8)
+            val pad = (8 * dp).toInt()
+            setPadding(pad, pad, pad, pad)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#0A0A0E"))
-                setStroke(4, Color.parseColor("#E5B85C"))
+                setStroke((2 * dp).toInt(), Color.parseColor("#E5B85C"))
             }
         }
 
-        val sizePx = (62 * resources.displayMetrics.density).toInt()
         paramsBubble = WindowManager.LayoutParams(
             sizePx,
             sizePx,
@@ -160,14 +216,15 @@ class FloatingBubbleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 40
-            y = 320
+            x = (16 * dp).toInt()
+            y = (160 * dp).toInt()
         }
 
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
+        val tapSlop = 12 * dp
 
         orb.setOnTouchListener { _, event ->
             when (event.action) {
@@ -178,35 +235,61 @@ class FloatingBubbleService : Service() {
                     initialTouchY = event.rawY
                     true
                 }
+
                 MotionEvent.ACTION_MOVE -> {
-                    paramsBubble.x = initialX + (event.rawX - initialTouchX).toInt()
-                    paramsBubble.y = initialY + (event.rawY - initialTouchY).toInt()
-                    windowManager.updateViewLayout(orb, paramsBubble)
+                    val maxX = (screenWidth - sizePx).coerceAtLeast(0)
+                    val maxY = (screenHeight - sizePx).coerceAtLeast(0)
+                    paramsBubble.x = (initialX + (event.rawX - initialTouchX).toInt()).coerceIn(0, maxX)
+                    paramsBubble.y = (initialY + (event.rawY - initialTouchY).toInt()).coerceIn(0, maxY)
+                    try {
+                        windowManager.updateViewLayout(orb, paramsBubble)
+                    } catch (_: Exception) {
+                    }
                     true
                 }
+
                 MotionEvent.ACTION_UP -> {
-                    val dx = kotlin.math.abs(event.rawX - initialTouchX)
-                    val dy = kotlin.math.abs(event.rawY - initialTouchY)
-                    if (dx < 12 && dy < 12) toggleOverlayCard()
+                    val dx = abs(event.rawX - initialTouchX)
+                    val dy = abs(event.rawY - initialTouchY)
+                    if (dx < tapSlop && dy < tapSlop) {
+                        toggleOverlayCard()
+                    }
                     true
                 }
+
                 else -> false
             }
         }
 
         bubbleView = orb
-        windowManager.addView(bubbleView, paramsBubble)
+        try {
+            windowManager.addView(bubbleView, paramsBubble)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed adding bubble view", e)
+            stopSelf()
+        }
     }
 
     private fun setupOverlayCard() {
         val dp = resources.displayMetrics.density
-        val container = LinearLayout(this).apply {
+        val container = object : LinearLayout(this) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    if (isExpanded) {
+                        toggleOverlayCard()
+                        return true
+                    }
+                }
+                return super.dispatchKeyEvent(event)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())
+            val pad = (16 * dp).toInt()
+            setPadding(pad, pad, pad, pad)
             background = GradientDrawable().apply {
                 cornerRadius = 24 * dp
                 setColor(Color.parseColor("#F5111116"))
-                setStroke(2, Color.parseColor("#E5B85C"))
+                setStroke((1.5f * dp).toInt(), Color.parseColor("#E5B85C"))
             }
         }
 
@@ -214,20 +297,20 @@ class FloatingBubbleService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+
         val title = TextView(this).apply {
             text = "RIZZ WINGMAN"
             setTextColor(Color.parseColor("#E5B85C"))
             textSize = 14f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        lateinit var speakBtn: Button
         val voicePill = TextView(this).apply {
             text = "🎙️ ${selectedVoice.displayName}"
             setTextColor(Color.parseColor("#0A0A0E"))
             textSize = 11.5f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            typeface = Typeface.DEFAULT_BOLD
             setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
             background = GradientDrawable().apply {
                 cornerRadius = 12 * dp
@@ -238,7 +321,7 @@ class FloatingBubbleService : Service() {
                 selectedVoice = voices[(voices.indexOf(selectedVoice) + 1) % voices.size]
                 speechManager.setVoice(selectedVoice)
                 text = "🎙️ ${selectedVoice.displayName}"
-                speakBtn.text = "🔊 ${selectedVoice.displayName}"
+                updateSpeakButtonUi()
                 Toast.makeText(
                     this@FloatingBubbleService,
                     "Locked Voice: ${selectedVoice.displayName} (${selectedVoice.subtitle})",
@@ -252,9 +335,10 @@ class FloatingBubbleService : Service() {
             text = "✕"
             setTextColor(Color.WHITE)
             textSize = 16f
-            setPadding(20, 4, 8, 4)
+            setPadding((12 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
             setOnClickListener { toggleOverlayCard() }
         }
+
         header.addView(title)
         header.addView(voicePill)
         header.addView(closeBtn)
@@ -284,7 +368,7 @@ class FloatingBubbleService : Service() {
             ).apply { topMargin = (10 * dp).toInt() }
         }
         val outputText = TextView(this).apply {
-            text = "Copy any chat text, tap Rizz, or translate both input & reply."
+            text = DEFAULT_PROMPT_HINT
             setTextColor(Color.parseColor("#EAEAF0"))
             textSize = 13.5f
             setLineSpacing(6f, 1.1f)
@@ -315,18 +399,31 @@ class FloatingBubbleService : Service() {
             ).apply { topMargin = (8 * dp).toInt() }
         }
 
-        fun makeActionButton(label: String, bgHex: String, textHex: String, onClick: () -> Unit): Button {
+        fun makeActionButton(
+            label: String,
+            bgHex: String,
+            textHex: String,
+            isLast: Boolean = false,
+            onClick: () -> Unit
+        ): Button {
             return Button(this).apply {
                 text = label
                 textSize = 11.5f
                 isAllCaps = false
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
+                setPadding((4 * dp).toInt(), 0, (4 * dp).toInt(), 0)
                 setTextColor(Color.parseColor(textHex))
                 background = GradientDrawable().apply {
                     cornerRadius = 12 * dp
                     setColor(Color.parseColor(bgHex))
                 }
                 layoutParams = LinearLayout.LayoutParams(0, (38 * dp).toInt(), 1f).apply {
-                    marginEnd = (6 * dp).toInt()
+                    if (!isLast) marginEnd = (6 * dp).toInt()
                 }
                 setOnClickListener { onClick() }
             }
@@ -334,15 +431,18 @@ class FloatingBubbleService : Service() {
 
         val rizzBtn = makeActionButton("🔥 Rizz", "#E5B85C", "#0B0B0E") {
             val query = inputBox.text.toString().trim()
-            if (query.isNotEmpty()) {
-                outputText.text = "Reading the room..."
-                serviceScope.launch {
-                    val res = aiRepository.generateRizz(
-                        listOf(ChatMessage(text = "They said: \"$query\"", isUser = true)),
-                        RizzMood.AUTO
-                    )
-                    outputText.text = res.getOrElse { it.message ?: "Error" }
-                }
+            if (query.isEmpty()) {
+                Toast.makeText(this, "Paste or type a message first", Toast.LENGTH_SHORT).show()
+                return@makeActionButton
+            }
+            activeAiJob?.cancel()
+            outputText.text = "Reading the room..."
+            activeAiJob = serviceScope.launch {
+                val res = aiRepository.generateRizz(
+                    listOf(ChatMessage(text = "They said: \"$query\"", isUser = true)),
+                    RizzMood.AUTO
+                )
+                outputText.text = res.getOrElse { it.message ?: "Error generating reply" }
             }
         }
 
@@ -350,11 +450,17 @@ class FloatingBubbleService : Service() {
             val query = inputBox.text.toString().trim()
             val reply = outputText.text.toString().trim()
             val targetLang = SupportedLanguages.ALL[selectedLangIndex]
-            val hasReply = reply.isNotEmpty() && !reply.startsWith("Copy any") && !reply.startsWith("Reading the room") && !reply.startsWith("Translating")
+            val hasReply = !isPlaceholderOrStatus(reply)
 
+            if (query.isEmpty() && !hasReply) {
+                Toast.makeText(this, "Nothing to translate yet", Toast.LENGTH_SHORT).show()
+                return@makeActionButton
+            }
+
+            activeAiJob?.cancel()
             if (query.isNotEmpty() && hasReply) {
                 outputText.text = "Translating both sides to ${targetLang.name}..."
-                serviceScope.launch {
+                activeAiJob = serviceScope.launch {
                     val res = aiRepository.translateBothSides(query, reply, targetLang)
                     if (res.isSuccess) {
                         val pair = res.getOrThrow()
@@ -364,26 +470,54 @@ class FloatingBubbleService : Service() {
                         outputText.text = res.exceptionOrNull()?.message ?: "Translation error"
                     }
                 }
-            } else if (query.isNotEmpty()) {
+            } else {
+                val sourceText = if (query.isNotEmpty()) query else reply
                 outputText.text = "Translating to ${targetLang.name}..."
-                serviceScope.launch {
-                    val res = aiRepository.translateText(query, targetLang)
-                    outputText.text = res.getOrElse { it.message ?: "Error" }
+                activeAiJob = serviceScope.launch {
+                    val res = aiRepository.translateText(sourceText, targetLang)
+                    outputText.text = res.getOrElse { it.message ?: "Translation error" }
                 }
             }
         }
 
-        speakBtn = makeActionButton("🔊 ${selectedVoice.displayName}", "#23232E", "#FFFFFF") {
-            val target = if (outputText.text.startsWith("Copy any")) inputBox.text.toString() else outputText.text.toString()
+        val speakBtn = makeActionButton("🔊 ${selectedVoice.displayName}", "#23232E", "#FFFFFF") {
+            if (isSpeaking) {
+                speechManager.stop()
+                return@makeActionButton
+            }
+
+            val outputCandidate = outputText.text.toString().trim()
+            val target = if (!isPlaceholderOrStatus(outputCandidate)) {
+                outputCandidate
+            } else {
+                inputBox.text.toString().trim()
+            }
+
+            if (target.isEmpty()) {
+                Toast.makeText(this, "Nothing to speak yet", Toast.LENGTH_SHORT).show()
+                return@makeActionButton
+            }
+
             val currentVoice = VoicePreferences.getSavedVoice(this)
             selectedVoice = currentVoice
-            Toast.makeText(this, "Speaking with ${currentVoice.displayName}...", Toast.LENGTH_SHORT).show()
-            speechManager.speak(target, currentVoice)
+            voicePillView?.text = "🎙️ ${currentVoice.displayName}"
+
+            speechManager.speak(target, currentVoice) { speaking ->
+                isSpeaking = speaking
+                updateSpeakButtonUi()
+            }
         }
         speakBtnView = speakBtn
 
-        val copyBtn = makeActionButton("📋 Copy", "#23232E", "#E5B85C") {
-            clipboardManager.setPrimaryClip(ClipData.newPlainText("Rizz Reply", outputText.text.toString()))
+        val copyBtn = makeActionButton("📋 Copy", "#23232E", "#E5B85C", isLast = true) {
+            val reply = outputText.text.toString().trim()
+            if (isPlaceholderOrStatus(reply)) {
+                Toast.makeText(this, "No reply to copy yet", Toast.LENGTH_SHORT).show()
+                return@makeActionButton
+            }
+            // Prevent our own clipListener from overwriting inputBox with the copied reply
+            lastDetectedClip = reply
+            clipboardManager.setPrimaryClip(ClipData.newPlainText("Rizz Reply", reply))
             Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
         }
 
@@ -406,6 +540,7 @@ class FloatingBubbleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
         overlayCardView = container
@@ -413,30 +548,59 @@ class FloatingBubbleService : Service() {
 
     private fun toggleOverlayCard() {
         if (isExpanded) {
-            windowManager.removeView(overlayCardView)
+            removeViewSafely(overlayCardView)
             isExpanded = false
         } else {
             syncPersistedPrefsToUi()
             val copied = readLatestClipText()
-            if (copied.isNotBlank()) {
+            if (copied.isNotBlank() &&
+                (copied != lastDetectedClip || inputBoxView?.text.isNullOrBlank())
+            ) {
                 lastDetectedClip = copied
                 inputBoxView?.setText(copied)
             }
 
-            windowManager.addView(overlayCardView, paramsCard)
-            isExpanded = true
+            try {
+                windowManager.addView(overlayCardView, paramsCard)
+                isExpanded = true
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed adding overlay card", e)
+            }
+        }
+    }
+
+    private fun removeViewSafely(view: View) {
+        try {
+            if (view.isAttachedToWindow) {
+                windowManager.removeViewImmediate(view)
+            }
+        } catch (_: Exception) {
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         try {
-            clipboardManager.removePrimaryClipChangedListener(clipListener)
+            if (::clipboardManager.isInitialized) {
+                clipboardManager.removePrimaryClipChangedListener(clipListener)
+            }
         } catch (_: Exception) {
         }
+        activeAiJob?.cancel()
         serviceScope.cancel()
-        speechManager.shutdown()
-        if (::bubbleView.isInitialized) windowManager.removeView(bubbleView)
-        if (isExpanded && ::overlayCardView.isInitialized) windowManager.removeView(overlayCardView)
+        if (::speechManager.isInitialized) {
+            speechManager.shutdown()
+        }
+        if (::bubbleView.isInitialized) {
+            removeViewSafely(bubbleView)
+        }
+        if (isExpanded && ::overlayCardView.isInitialized) {
+            removeViewSafely(overlayCardView)
+        }
+    }
+
+    private companion object {
+        const val TAG = "FloatingBubbleService"
+        const val DEFAULT_PROMPT_HINT = "Copy any chat text, tap Rizz, or translate both input & reply."
     }
 }
