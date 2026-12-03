@@ -141,10 +141,20 @@ fun RizzMainScreen(
             it.name.contains(langSearchQuery, ignoreCase = true)
         }
         AlertDialog(
-            onDismissRequest = { showLanguageDialog = false },
+            onDismissRequest = {
+                showLanguageDialog = false
+                langSearchQuery = ""
+            },
             containerColor = SurfaceDark,
             title = {
-                Text("Select Language (33)", color = LuxuryGold, fontWeight = FontWeight.Bold)
+                Column {
+                    Text("Translate To Language", color = LuxuryGold, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Current: ${selectedLanguage.flag} ${selectedLanguage.name} • Tap any to switch",
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
+                }
             },
             text = {
                 Column {
@@ -163,34 +173,59 @@ fun RizzMainScreen(
                     Spacer(Modifier.height(10.dp))
                     LazyColumn(modifier = Modifier.height(300.dp)) {
                         items(filtered) { lang ->
+                            val isCurrent = lang == selectedLanguage
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isCurrent) CardElevated else Color.Transparent)
                                     .clickable {
                                         selectedLanguage = lang
                                         VoicePreferences.saveLanguage(context, lang)
                                         showLanguageDialog = false
                                         langSearchQuery = ""
-                                        if (inputText.isNotBlank()) translateCurrentInput(lang)
+                                        if (inputText.isNotBlank()) {
+                                            translateCurrentInput(lang)
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                "Switched translation to ${lang.flag} ${lang.name}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
                                     }
-                                    .padding(vertical = 10.dp, horizontal = 6.dp),
+                                    .padding(vertical = 10.dp, horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(lang.flag, fontSize = 18.sp)
                                 Spacer(Modifier.width(10.dp))
                                 Text(
                                     lang.name,
-                                    color = if (lang == selectedLanguage) LuxuryGold else TextPrimary,
-                                    fontWeight = if (lang == selectedLanguage) FontWeight.Bold else FontWeight.Normal,
-                                    fontSize = 15.sp
+                                    color = if (isCurrent) LuxuryGold else TextPrimary,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 15.sp,
+                                    modifier = Modifier.weight(1f)
                                 )
+                                if (isCurrent) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = "Selected",
+                                        tint = LuxuryGold,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showLanguageDialog = false }) {
+                TextButton(
+                    onClick = {
+                        showLanguageDialog = false
+                        langSearchQuery = ""
+                    }
+                ) {
                     Text("Close", color = LuxuryGold)
                 }
             }
@@ -435,21 +470,17 @@ fun RizzMainScreen(
                 )
 
                 AssistChip(
-                    onClick = {
-                        if (inputText.isNotBlank()) translateCurrentInput() else showLanguageDialog = true
-                    },
+                    onClick = { showLanguageDialog = true },
                     label = {
-                        Text("${selectedLanguage.flag} ${selectedLanguage.name}", fontSize = 12.sp, color = TextPrimary)
+                        Text(
+                            "Translate (${selectedLanguage.flag} ${selectedLanguage.name})",
+                            fontSize = 12.sp,
+                            color = LuxuryGold
+                        )
                     },
                     leadingIcon = {
                         Icon(Icons.Default.Translate, null, tint = LuxuryGold, modifier = Modifier.size(15.dp))
                     },
-                    colors = AssistChipDefaults.assistChipColors(containerColor = SurfaceDark)
-                )
-
-                AssistChip(
-                    onClick = { showLanguageDialog = true },
-                    label = { Text("33 Languages", fontSize = 12.sp, color = LuxuryGold) },
                     colors = AssistChipDefaults.assistChipColors(containerColor = SurfaceDark)
                 )
 
