@@ -1,4 +1,4 @@
-package com.rizz.app.service
+lpackage com.rizz.app.service
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 class FloatingBubbleService : Service() {
 
     private lateinit var windowManager: WindowManager
+    private lateinit var clipboardManager: ClipboardManager
     private lateinit var bubbleView: View
     private lateinit var overlayCardView: View
     private lateinit var paramsBubble: WindowManager.LayoutParams
@@ -51,10 +52,26 @@ class FloatingBubbleService : Service() {
     private var isExpanded = false
     private var selectedLangIndex = 0
     private var selectedVoice = RizzVoice.FLARE
+    private var lastDetectedClip: String = ""
 
     private var voicePillView: TextView? = null
     private var speakBtnView: Button? = null
     private var langCycleBtnView: TextView? = null
+    private var inputBoxView: EditText? = null
+    private var outputTextView: TextView? = null
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        val copied = readLatestClipText()
+        if (copied.isNotBlank() && copied != lastDetectedClip) {
+            lastDetectedClip = copied
+            inputBoxView?.setText(copied)
+            Toast.makeText(
+                this,
+                "Copied text detected",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -69,9 +86,20 @@ class FloatingBubbleService : Service() {
             setVoice(selectedVoice)
         }
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        lastDetectedClip = readLatestClipText()
+        clipboardManager.addPrimaryClipChangedListener(clipListener)
 
         setupBubbleView()
         setupOverlayCard()
+    }
+
+    private fun readLatestClipText(): String {
+        return try {
+            clipboardManager.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().trim()
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun startForegroundNotification() {
@@ -232,7 +260,7 @@ class FloatingBubbleService : Service() {
         header.addView(closeBtn)
 
         val inputBox = EditText(this).apply {
-            hint = "Paste or edit copied message..."
+            hint = "Paste or copy any message..."
             setHintTextColor(Color.parseColor("#7A7A8C"))
             setTextColor(Color.WHITE)
             textSize = 14f
@@ -247,6 +275,7 @@ class FloatingBubbleService : Service() {
                 setColor(Color.parseColor("#1C1C24"))
             }
         }
+        inputBoxView = inputBox
 
         val outputScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -255,11 +284,12 @@ class FloatingBubbleService : Service() {
             ).apply { topMargin = (10 * dp).toInt() }
         }
         val outputText = TextView(this).apply {
-            text = "Copy any chat text, tap Rizz, or cycle through 33 languages & voices."
+            text = "Copy any chat text, tap Rizz, or translate both input & reply."
             setTextColor(Color.parseColor("#EAEAF0"))
             textSize = 13.5f
             setLineSpacing(6f, 1.1f)
         }
+        outputTextView = outputText
         outputScroll.addView(outputText)
 
         val langCycleBtn = TextView(this).apply {
@@ -308,7 +338,7 @@ class FloatingBubbleService : Service() {
                 outputText.text = "Reading the room..."
                 serviceScope.launch {
                     val res = aiRepository.generateRizz(
-                        listOf(ChatMessage(text = "They said: \"$query\" — give me 3 killer replies.", isUser = true)),
+                        listOf(ChatMessage(text = "They said: \"$query\"", isUser = true)),
                         RizzMood.AUTO
                     )
                     outputText.text = res.getOrElse { it.message ?: "Error" }
@@ -318,8 +348,23 @@ class FloatingBubbleService : Service() {
 
         val translateBtn = makeActionButton("🌍 Translate", "#23232E", "#FFFFFF") {
             val query = inputBox.text.toString().trim()
-            if (query.isNotEmpty()) {
-                val targetLang = SupportedLanguages.ALL[selectedLangIndex]
+            val reply = outputText.text.toString().trim()
+            val targetLang = SupportedLanguages.ALL[selectedLangIndex]
+            val hasReply = reply.isNotEmpty() && !reply.startsWith("Copy any") && !reply.startsWith("Reading the room") && !reply.startsWith("Translating")
+
+            if (query.isNotEmpty() && hasReply) {
+                outputText.text = "Translating both sides to ${targetLang.name}..."
+                serviceScope.launch {
+                    val res = aiRepository.translateBothSides(query, reply, targetLang)
+                    if (res.isSuccess) {
+                        val pair = res.getOrThrow()
+                        inputBox.setText(pair.translatedInput)
+                        outputText.text = pair.translatedOutput
+                    } else {
+                        outputText.text = res.exceptionOrNull()?.message ?: "Translation error"
+                    }
+                }
+            } else if (query.isNotEmpty()) {
                 outputText.text = "Translating to ${targetLang.name}..."
                 serviceScope.launch {
                     val res = aiRepository.translateText(query, targetLang)
@@ -338,8 +383,7 @@ class FloatingBubbleService : Service() {
         speakBtnView = speakBtn
 
         val copyBtn = makeActionButton("📋 Copy", "#23232E", "#E5B85C") {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("Rizz Reply", outputText.text.toString()))
+            clipboardManager.setPrimaryClip(ClipData.newPlainText("Rizz Reply", outputText.text.toString()))
             Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
         }
 
@@ -353,8 +397,6 @@ class FloatingBubbleService : Service() {
         container.addView(outputScroll)
         container.addView(langCycleBtn)
         container.addView(btnRow)
-
-        container.tag = inputBox
 
         paramsCard = WindowManager.LayoutParams(
             (resources.displayMetrics.widthPixels * 0.90).toInt(),
@@ -375,9 +417,11 @@ class FloatingBubbleService : Service() {
             isExpanded = false
         } else {
             syncPersistedPrefsToUi()
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val copied = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-            (overlayCardView.tag as? EditText)?.setText(copied)
+            val copied = readLatestClipText()
+            if (copied.isNotBlank()) {
+                lastDetectedClip = copied
+                inputBoxView?.setText(copied)
+            }
 
             windowManager.addView(overlayCardView, paramsCard)
             isExpanded = true
@@ -386,6 +430,10 @@ class FloatingBubbleService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            clipboardManager.removePrimaryClipChangedListener(clipListener)
+        } catch (_: Exception) {
+        }
         serviceScope.cancel()
         speechManager.shutdown()
         if (::bubbleView.isInitialized) windowManager.removeView(bubbleView)
