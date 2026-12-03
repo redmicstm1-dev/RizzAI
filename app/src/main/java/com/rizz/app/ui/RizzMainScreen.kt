@@ -1,4 +1,4 @@
-lpackage com.rizz.app.ui
+package com.rizz.app.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -96,7 +96,6 @@ fun RizzMainScreen(
         }
     }
 
-    // Keep voice & language synced if changed from FloatingBubbleService while app was backgrounded
     DisposableEffect(context) {
         val lifecycleOwner = context.findLifecycleOwner()
         val observer = LifecycleEventObserver { _, event ->
@@ -143,10 +142,13 @@ fun RizzMainScreen(
         if (promptOverride == null) inputText = ""
         isLoading = true
 
+        val nonWelcomeCount = messages.count { it.id != WELCOME_MESSAGE_ID }
+        var seen = 0
         val historyForAi = messages
             .filter { it.id != WELCOME_MESSAGE_ID }
-            .mapIndexed { idx, msg ->
-                if (idx == messages.count { it.id != WELCOME_MESSAGE_ID } - 1 && promptOverride != null) {
+            .map { msg ->
+                seen++
+                if (seen == nonWelcomeCount && promptOverride != null) {
                     msg.copy(text = raw)
                 } else {
                     msg
