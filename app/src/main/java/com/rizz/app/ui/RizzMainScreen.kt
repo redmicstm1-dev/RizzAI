@@ -61,6 +61,7 @@ fun RizzMainScreen(
     var selectedVoice by remember { mutableStateOf(VoicePreferences.getSavedVoice(context)) }
     var selectedLanguage by remember { mutableStateOf(VoicePreferences.getSavedLanguage(context)) }
     var inputText by remember { mutableStateOf("") }
+    var lastIncomingText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
     var isSpeaking by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
@@ -83,6 +84,7 @@ fun RizzMainScreen(
     LaunchedEffect(incomingSharedText) {
         if (!incomingSharedText.isNullOrBlank()) {
             inputText = incomingSharedText
+            lastIncomingText = incomingSharedText
             onClearSharedText()
         }
     }
@@ -95,6 +97,9 @@ fun RizzMainScreen(
         val raw = (promptOverride ?: inputText).trim()
         if (raw.isEmpty() || isLoading) return
 
+        if (promptOverride == null) {
+            lastIncomingText = raw
+        }
         val displayMsg = customPromptText ?: raw
         messages.add(ChatMessage(text = displayMsg, isUser = true))
         if (promptOverride == null) inputText = ""
@@ -110,20 +115,61 @@ fun RizzMainScreen(
         }
     }
 
-    fun translateCurrentInput(targetLang: RizzLanguage = selectedLanguage) {
-        val raw = inputText.trim()
-        if (raw.isEmpty() || isLoading) return
-        messages.add(
-            ChatMessage(
-                text = "Translate to ${targetLang.flag} ${targetLang.name}:\n\"$raw\"",
-                isUser = true
-            )
-        )
-        inputText = ""
-        isLoading = true
+    fun translateConversationOrInput(targetLang: RizzLanguage = selectedLanguage) {
+        if (isLoading) return
+        val lastAiMsgIndex = messages.indexOfLast { !it.isUser && it.id != "welcome" }
+        val sourceInput = if (inputText.isNotBlank()) inputText.trim() else lastIncomingText.trim()
 
+        if (sourceInput.isNotEmpty() && lastAiMsgIndex >= 0) {
+            val currentReply = messages[lastAiMsgIndex].text
+            isLoading = true
+            scope.launch {
+                val dual = aiRepository.translateBothSides(sourceInput, currentReply, targetLang)
+                isLoading = false
+                if (dual.isSuccess) {
+                    val pair = dual.getOrThrow()
+                    messages.add(
+                        ChatMessage(
+                            text = pair.translatedInput,
+                            isUser = true,
+                            tag = "Input • ${targetLang.flag} ${targetLang.name}"
+                        )
+                    )
+                    messages.add(
+                        ChatMessage(
+                            text = pair.translatedOutput,
+                            isUser = false,
+                            tag = "Reply • ${targetLang.flag} ${targetLang.name}"
+                        )
+                    )
+                    inputText = ""
+                    listState.animateScrollToItem(messages.size - 1)
+                } else {
+                    Toast.makeText(
+                        context,
+                        dual.exceptionOrNull()?.message ?: "Translation failed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            return
+        }
+
+        val targetText = if (inputText.isNotBlank()) {
+            inputText.trim()
+        } else {
+            messages.lastOrNull { !it.isUser }?.text.orEmpty()
+        }
+        if (targetText.isBlank()) return
+
+        if (inputText.isNotBlank()) {
+            lastIncomingText = targetText
+            inputText = ""
+        }
+
+        isLoading = true
         scope.launch {
-            val result = aiRepository.translateText(raw, targetLang)
+            val result = aiRepository.translateText(targetText, targetLang)
             isLoading = false
             messages.add(
                 ChatMessage(
@@ -150,7 +196,7 @@ fun RizzMainScreen(
                 Column {
                     Text("Translate To Language", color = LuxuryGold, fontWeight = FontWeight.Bold)
                     Text(
-                        "Current: ${selectedLanguage.flag} ${selectedLanguage.name} • Tap any to switch",
+                        "Current: ${selectedLanguage.flag} ${selectedLanguage.name} • Translates input & reply",
                         color = TextMuted,
                         fontSize = 12.sp
                     )
@@ -184,15 +230,7 @@ fun RizzMainScreen(
                                         VoicePreferences.saveLanguage(context, lang)
                                         showLanguageDialog = false
                                         langSearchQuery = ""
-                                        if (inputText.isNotBlank()) {
-                                            translateCurrentInput(lang)
-                                        } else {
-                                            Toast.makeText(
-                                                context,
-                                                "Switched translation to ${lang.flag} ${lang.name}",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
+                                        translateConversationOrInput(lang)
                                     }
                                     .padding(vertical = 10.dp, horizontal = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -441,6 +479,7 @@ fun RizzMainScreen(
                         val clip = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                         if (clip.isNotBlank()) {
                             inputText = clip
+                            lastIncomingText = clip
                         } else {
                             Toast.makeText(context, "Clipboard empty", Toast.LENGTH_SHORT).show()
                         }
@@ -455,9 +494,11 @@ fun RizzMainScreen(
                 AssistChip(
                     onClick = {
                         if (inputText.isNotBlank()) {
+                            val incoming = inputText.trim()
+                            lastIncomingText = incoming
                             sendMessage(
-                                promptOverride = "They sent me this: \"${inputText.trim()}\". Decode their vibe and give me 3 killer replies.",
-                                customPromptText = "Reply to: \"${inputText.trim()}\""
+                                promptOverride = "They sent me this: \"$incoming\". Decode their vibe and give me one killer reply.",
+                                customPromptText = incoming
                             )
                             inputText = ""
                         }
