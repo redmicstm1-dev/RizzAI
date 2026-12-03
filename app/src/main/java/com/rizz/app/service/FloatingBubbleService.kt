@@ -30,6 +30,7 @@ import com.rizz.app.data.ChatMessage
 import com.rizz.app.data.RizzMood
 import com.rizz.app.data.RizzVoice
 import com.rizz.app.data.SupportedLanguages
+import com.rizz.app.data.VoicePreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -51,12 +52,22 @@ class FloatingBubbleService : Service() {
     private var selectedLangIndex = 0
     private var selectedVoice = RizzVoice.FLARE
 
+    private var voicePillView: TextView? = null
+    private var speakBtnView: Button? = null
+    private var langCycleBtnView: TextView? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        selectedVoice = VoicePreferences.getSavedVoice(this)
+        val savedLang = VoicePreferences.getSavedLanguage(this)
+        selectedLangIndex = SupportedLanguages.ALL.indexOfFirst { it.name == savedLang.name }.coerceAtLeast(0)
+
         startForegroundNotification()
-        speechManager = SpeechManager(this, aiRepository)
+        speechManager = SpeechManager(this, aiRepository).apply {
+            setVoice(selectedVoice)
+        }
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
         setupBubbleView()
@@ -86,6 +97,19 @@ class FloatingBubbleService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else
             @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+
+    private fun syncPersistedPrefsToUi() {
+        selectedVoice = VoicePreferences.getSavedVoice(this)
+        speechManager.setVoice(selectedVoice)
+
+        val savedLang = VoicePreferences.getSavedLanguage(this)
+        selectedLangIndex = SupportedLanguages.ALL.indexOfFirst { it.name == savedLang.name }.coerceAtLeast(0)
+
+        voicePillView?.text = "🎙️ ${selectedVoice.displayName}"
+        speakBtnView?.text = "🔊 ${selectedVoice.displayName}"
+        val currentLang = SupportedLanguages.ALL[selectedLangIndex]
+        langCycleBtnView?.text = "🌍 Target Language: ${currentLang.flag} ${currentLang.name} (Tap to switch)"
+    }
 
     private fun setupBubbleView() {
         val orb = ImageView(this).apply {
@@ -184,16 +208,17 @@ class FloatingBubbleService : Service() {
             setOnClickListener {
                 val voices = RizzVoice.entries
                 selectedVoice = voices[(voices.indexOf(selectedVoice) + 1) % voices.size]
-                speechManager.activeVoice = selectedVoice
+                speechManager.setVoice(selectedVoice)
                 text = "🎙️ ${selectedVoice.displayName}"
                 speakBtn.text = "🔊 ${selectedVoice.displayName}"
                 Toast.makeText(
                     this@FloatingBubbleService,
-                    "Voice: ${selectedVoice.displayName} (${selectedVoice.subtitle})",
+                    "Locked Voice: ${selectedVoice.displayName} (${selectedVoice.subtitle})",
                     Toast.LENGTH_SHORT
                 ).show()
             }
         }
+        voicePillView = voicePill
 
         val closeBtn = TextView(this).apply {
             text = "✕"
@@ -246,9 +271,11 @@ class FloatingBubbleService : Service() {
             setOnClickListener {
                 selectedLangIndex = (selectedLangIndex + 1) % SupportedLanguages.ALL.size
                 val nextLang = SupportedLanguages.ALL[selectedLangIndex]
+                VoicePreferences.saveLanguage(this@FloatingBubbleService, nextLang)
                 text = "🌍 Target Language: ${nextLang.flag} ${nextLang.name} (Tap to switch)"
             }
         }
+        langCycleBtnView = langCycleBtn
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -303,9 +330,12 @@ class FloatingBubbleService : Service() {
 
         speakBtn = makeActionButton("🔊 ${selectedVoice.displayName}", "#23232E", "#FFFFFF") {
             val target = if (outputText.text.startsWith("Copy any")) inputBox.text.toString() else outputText.text.toString()
-            Toast.makeText(this, "Speaking with ${selectedVoice.displayName}...", Toast.LENGTH_SHORT).show()
-            speechManager.speak(target, selectedVoice)
+            val currentVoice = VoicePreferences.getSavedVoice(this)
+            selectedVoice = currentVoice
+            Toast.makeText(this, "Speaking with ${currentVoice.displayName}...", Toast.LENGTH_SHORT).show()
+            speechManager.speak(target, currentVoice)
         }
+        speakBtnView = speakBtn
 
         val copyBtn = makeActionButton("📋 Copy", "#23232E", "#E5B85C") {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -344,6 +374,7 @@ class FloatingBubbleService : Service() {
             windowManager.removeView(overlayCardView)
             isExpanded = false
         } else {
+            syncPersistedPrefsToUi()
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val copied = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
             (overlayCardView.tag as? EditText)?.setText(copied)
