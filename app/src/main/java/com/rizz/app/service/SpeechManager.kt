@@ -167,6 +167,15 @@ class SpeechManager(
         )
     }
 
+    private fun releasePlayerOnly() {
+        try {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        } catch (_: Exception) {
+        }
+        mediaPlayer = null
+    }
+
     fun stop() {
         playbackGeneration++
         currentSpeakJob?.cancel()
