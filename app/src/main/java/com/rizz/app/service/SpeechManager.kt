@@ -5,6 +5,7 @@ import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
 import com.rizz.app.data.AiRepository
 import com.rizz.app.data.RizzVoice
+import com.rizz.app.data.VoicePreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,19 +16,21 @@ import java.io.File
 import java.util.Locale
 
 class SpeechManager(
-    private val context: Context,
+    context: Context,
     private val aiRepository: AiRepository = AiRepository()
 ) {
+    private val appContext: Context = context.applicationContext
     private var localTts: TextToSpeech? = null
     private var isLocalReady = false
     private var mediaPlayer: MediaPlayer? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var currentSpeakJob: Job? = null
 
-    var activeVoice: RizzVoice = RizzVoice.FLARE
+    var activeVoice: RizzVoice = VoicePreferences.getSavedVoice(appContext)
+        private set
 
     init {
-        localTts = TextToSpeech(context.applicationContext) { status ->
+        localTts = TextToSpeech(appContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 localTts?.language = Locale.US
                 isLocalReady = true
@@ -35,23 +38,30 @@ class SpeechManager(
         }
     }
 
+    fun setVoice(voice: RizzVoice) {
+        activeVoice = voice
+        VoicePreferences.saveVoice(appContext, voice)
+    }
+
     fun speak(
         text: String,
-        voice: RizzVoice = activeVoice,
+        voice: RizzVoice? = null,
         onStateChange: ((Boolean) -> Unit)? = null
     ) {
         if (text.isBlank()) return
+        val lockedVoice = voice ?: VoicePreferences.getSavedVoice(appContext)
+        setVoice(lockedVoice)
         stop()
 
         currentSpeakJob = scope.launch {
             onStateChange?.invoke(true)
-            val synthesizedAudio = aiRepository.synthesizeGeminiSpeech(text, voice)
+            val synthesizedAudio = aiRepository.synthesizeGeminiSpeech(text, lockedVoice)
             if (synthesizedAudio.isSuccess) {
                 playWavBytes(synthesizedAudio.getOrThrow()) {
                     onStateChange?.invoke(false)
                 }
             } else {
-                speakWithLocalFallback(text, voice)
+                speakWithLocalFallback(text, lockedVoice)
                 onStateChange?.invoke(false)
             }
         }
@@ -59,17 +69,20 @@ class SpeechManager(
 
     private fun playWavBytes(bytes: ByteArray, onComplete: () -> Unit) {
         try {
-            val tempFile = File(context.cacheDir, "rizz_voice_${System.currentTimeMillis()}.wav")
+            releasePlayerOnly()
+            val tempFile = File(appContext.cacheDir, "rizz_voice_${System.currentTimeMillis()}.wav")
             tempFile.writeBytes(bytes)
 
             mediaPlayer = MediaPlayer().apply {
                 setDataSource(tempFile.absolutePath)
                 setOnCompletionListener {
                     tempFile.delete()
+                    releasePlayerOnly()
                     onComplete()
                 }
                 setOnErrorListener { _, _, _ ->
                     tempFile.delete()
+                    releasePlayerOnly()
                     onComplete()
                     true
                 }
@@ -77,6 +90,7 @@ class SpeechManager(
                 start()
             }
         } catch (_: Exception) {
+            releasePlayerOnly()
             onComplete()
         }
     }
@@ -93,18 +107,22 @@ class SpeechManager(
             cleanText,
             TextToSpeech.QUEUE_FLUSH,
             null,
-            "RIZZ_FALLBACK_${System.currentTimeMillis()}"
+            "RIZZ_LOCKED_${voice.name}_${System.currentTimeMillis()}"
         )
     }
 
-    fun stop() {
-        currentSpeakJob?.cancel()
+    private fun releasePlayerOnly() {
         try {
             mediaPlayer?.stop()
             mediaPlayer?.release()
         } catch (_: Exception) {
         }
         mediaPlayer = null
+    }
+
+    fun stop() {
+        currentSpeakJob?.cancel()
+        releasePlayerOnly()
         localTts?.stop()
     }
 
