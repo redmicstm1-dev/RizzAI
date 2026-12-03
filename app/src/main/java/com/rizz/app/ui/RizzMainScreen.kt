@@ -1,8 +1,9 @@
-package com.rizz.app.ui
+lpackage com.rizz.app.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -31,6 +32,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.rizz.app.R
 import com.rizz.app.data.AiRepository
 import com.rizz.app.data.ChatMessage
@@ -54,7 +58,7 @@ fun RizzMainScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val aiRepository = remember { AiRepository() }
-    val speechManager = remember { SpeechManager(context, aiRepository) }
+    val speechManager = remember(context) { SpeechManager(context, aiRepository) }
     val listState = rememberLazyListState()
 
     var selectedMood by remember { mutableStateOf(RizzMood.AUTO) }
@@ -64,6 +68,7 @@ fun RizzMainScreen(
     var lastIncomingText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
     var isSpeaking by remember { mutableStateOf(false) }
+    var speakingMessageId by remember { mutableStateOf<String?>(null) }
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showVoiceDialog by remember { mutableStateOf(false) }
     var langSearchQuery by remember { mutableStateOf("") }
@@ -71,6 +76,7 @@ fun RizzMainScreen(
     val messages = remember {
         mutableStateListOf(
             ChatMessage(
+                id = WELCOME_MESSAGE_ID,
                 text = "Talk to me. Paste what they texted, switch between 33 languages, or let Flare & Glow voice your next move.",
                 isUser = false
             )
@@ -83,14 +89,45 @@ fun RizzMainScreen(
 
     LaunchedEffect(incomingSharedText) {
         if (!incomingSharedText.isNullOrBlank()) {
-            inputText = incomingSharedText
-            lastIncomingText = incomingSharedText
+            val shared = incomingSharedText.trim()
+            inputText = shared
+            lastIncomingText = shared
             onClearSharedText()
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { speechManager.shutdown() }
+    // Keep voice & language synced if changed from FloatingBubbleService while app was backgrounded
+    DisposableEffect(context) {
+        val lifecycleOwner = context.findLifecycleOwner()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                selectedVoice = VoicePreferences.getSavedVoice(context)
+                selectedLanguage = VoicePreferences.getSavedLanguage(context)
+                speechManager.setVoice(selectedVoice)
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            speechManager.shutdown()
+        }
+    }
+
+    fun speakText(text: String, messageId: String? = null, voice: RizzVoice = selectedVoice) {
+        if (text.isBlank()) return
+        if (isSpeaking && speakingMessageId == messageId) {
+            speechManager.stop()
+            isSpeaking = false
+            speakingMessageId = null
+            return
+        }
+        speakingMessageId = messageId
+        speechManager.speak(text, voice) { active ->
+            isSpeaking = active
+            if (!active) {
+                speakingMessageId = null
+            }
+        }
     }
 
     fun sendMessage(promptOverride: String? = null, customPromptText: String? = null) {
@@ -100,25 +137,38 @@ fun RizzMainScreen(
         if (promptOverride == null) {
             lastIncomingText = raw
         }
-        val displayMsg = customPromptText ?: raw
-        messages.add(ChatMessage(text = displayMsg, isUser = true))
+        val displayMsg = (customPromptText ?: raw).trim()
+        val userMsg = ChatMessage(text = displayMsg, isUser = true)
+        messages.add(userMsg)
         if (promptOverride == null) inputText = ""
         isLoading = true
 
+        val historyForAi = messages
+            .filter { it.id != WELCOME_MESSAGE_ID }
+            .mapIndexed { idx, msg ->
+                if (idx == messages.count { it.id != WELCOME_MESSAGE_ID } - 1 && promptOverride != null) {
+                    msg.copy(text = raw)
+                } else {
+                    msg
+                }
+            }
+
         scope.launch {
-            listState.animateScrollToItem(messages.size - 1)
-            val result = aiRepository.generateRizz(messages.toList(), selectedMood)
+            listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
+            val result = aiRepository.generateRizz(historyForAi, selectedMood)
             isLoading = false
             val reply = result.getOrElse { it.message ?: "Signal dropped—try again in a second." }
             messages.add(ChatMessage(text = reply, isUser = false))
-            listState.animateScrollToItem(messages.size - 1)
+            listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
         }
     }
 
     fun translateConversationOrInput(targetLang: RizzLanguage = selectedLanguage) {
         if (isLoading) return
-        val lastAiMsgIndex = messages.indexOfLast { !it.isUser && it.id != "welcome" }
-        val sourceInput = if (inputText.isNotBlank()) inputText.trim() else lastIncomingText.trim()
+        val lastAiMsgIndex = messages.indexOfLast { !it.isUser && it.id != WELCOME_MESSAGE_ID }
+        val sourceInput = inputText.trim()
+            .ifEmpty { lastIncomingText.trim() }
+            .ifEmpty { messages.lastOrNull { it.isUser && it.id != WELCOME_MESSAGE_ID }?.text.orEmpty() }
 
         if (sourceInput.isNotEmpty() && lastAiMsgIndex >= 0) {
             val currentReply = messages[lastAiMsgIndex].text
@@ -143,7 +193,7 @@ fun RizzMainScreen(
                         )
                     )
                     inputText = ""
-                    listState.animateScrollToItem(messages.size - 1)
+                    listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
                 } else {
                     Toast.makeText(
                         context,
@@ -158,9 +208,12 @@ fun RizzMainScreen(
         val targetText = if (inputText.isNotBlank()) {
             inputText.trim()
         } else {
-            messages.lastOrNull { !it.isUser }?.text.orEmpty()
+            messages.lastOrNull { !it.isUser && it.id != WELCOME_MESSAGE_ID }?.text.orEmpty()
         }
-        if (targetText.isBlank()) return
+        if (targetText.isBlank()) {
+            Toast.makeText(context, "Paste or send a message to translate", Toast.LENGTH_SHORT).show()
+            return
+        }
 
         if (inputText.isNotBlank()) {
             lastIncomingText = targetText
@@ -178,7 +231,7 @@ fun RizzMainScreen(
                     tag = "${targetLang.flag} ${targetLang.name}"
                 )
             )
-            listState.animateScrollToItem(messages.size - 1)
+            listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
         }
     }
 
@@ -218,7 +271,7 @@ fun RizzMainScreen(
                     )
                     Spacer(Modifier.height(10.dp))
                     LazyColumn(modifier = Modifier.height(300.dp)) {
-                        items(filtered) { lang ->
+                        items(filtered, key = { it.name }) { lang ->
                             val isCurrent = lang == selectedLanguage
                             Row(
                                 modifier = Modifier
@@ -295,12 +348,11 @@ fun RizzMainScreen(
                                     selectedVoice = voice
                                     speechManager.setVoice(voice)
                                     showVoiceDialog = false
-                                    speechManager.speak(
-                                        "Hey, this is ${voice.displayName}. Locked in and ready.",
-                                        voice
-                                    ) {
-                                        isSpeaking = it
-                                    }
+                                    speakText(
+                                        text = "Hey, this is ${voice.displayName}. Locked in and ready.",
+                                        messageId = "voice_preview_${voice.name}",
+                                        voice = voice
+                                    )
                                 }
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -397,6 +449,7 @@ fun RizzMainScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
         ) {
             Row(
                 modifier = Modifier
@@ -442,9 +495,8 @@ fun RizzMainScreen(
                     ChatBubbleCard(
                         message = msg,
                         voiceName = selectedVoice.displayName,
-                        onSpeak = {
-                            speechManager.speak(msg.text, selectedVoice) { isSpeaking = it }
-                        },
+                        isCurrentlySpeaking = isSpeaking && speakingMessageId == msg.id,
+                        onSpeak = { speakText(msg.text, msg.id, selectedVoice) },
                         onCopy = {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("Rizz", msg.text))
@@ -476,7 +528,7 @@ fun RizzMainScreen(
                 AssistChip(
                     onClick = {
                         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        val clip = cb.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
                         if (clip.isNotBlank()) {
                             inputText = clip
                             lastIncomingText = clip
@@ -493,14 +545,16 @@ fun RizzMainScreen(
 
                 AssistChip(
                     onClick = {
-                        if (inputText.isNotBlank()) {
+                        if (inputText.isNotBlank() && !isLoading) {
                             val incoming = inputText.trim()
                             lastIncomingText = incoming
+                            inputText = ""
                             sendMessage(
                                 promptOverride = "They sent me this: \"$incoming\". Decode their vibe and give me one killer reply.",
                                 customPromptText = incoming
                             )
-                            inputText = ""
+                        } else if (inputText.isBlank()) {
+                            Toast.makeText(context, "Paste or type their message first", Toast.LENGTH_SHORT).show()
                         }
                     },
                     label = { Text("Decode & Reply", fontSize = 12.sp, color = TextPrimary) },
@@ -530,8 +584,16 @@ fun RizzMainScreen(
                         if (isSpeaking) {
                             speechManager.stop()
                             isSpeaking = false
-                        } else if (inputText.isNotBlank()) {
-                            speechManager.speak(inputText, selectedVoice) { isSpeaking = it }
+                            speakingMessageId = null
+                        } else {
+                            val fallbackMsg = messages.lastOrNull { !it.isUser && it.id != WELCOME_MESSAGE_ID }
+                            val target = inputText.trim().ifEmpty { fallbackMsg?.text.orEmpty() }
+                            val msgId = if (inputText.isNotBlank()) "input_preview" else fallbackMsg?.id
+                            if (target.isNotEmpty()) {
+                                speakText(target, msgId, selectedVoice)
+                            } else {
+                                Toast.makeText(context, "Type or generate a reply to read", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     label = {
@@ -542,7 +604,12 @@ fun RizzMainScreen(
                         )
                     },
                     leadingIcon = {
-                        Icon(Icons.AutoMirrored.Filled.VolumeUp, null, tint = LuxuryGold, modifier = Modifier.size(15.dp))
+                        Icon(
+                            if (isSpeaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
+                            null,
+                            tint = LuxuryGold,
+                            modifier = Modifier.size(15.dp)
+                        )
                     },
                     colors = AssistChipDefaults.assistChipColors(containerColor = SurfaceDark)
                 )
@@ -577,12 +644,14 @@ fun RizzMainScreen(
                     )
                 )
                 Spacer(Modifier.width(10.dp))
+                val canSend = inputText.isNotBlank() && !isLoading
                 IconButton(
                     onClick = { sendMessage() },
+                    enabled = canSend,
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(LuxuryGold)
+                        .background(if (canSend) LuxuryGold else LuxuryGold.copy(alpha = 0.4f))
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.Send,
@@ -599,12 +668,19 @@ fun RizzMainScreen(
 private fun ChatBubbleCard(
     message: ChatMessage,
     voiceName: String,
+    isCurrentlySpeaking: Boolean,
     onSpeak: () -> Unit,
     onCopy: () -> Unit
 ) {
     val align = if (message.isUser) Alignment.End else Alignment.Start
     val bgColor = if (message.isUser) CardElevated else SurfaceDark
     val borderColor = if (message.isUser) Color(0xFF323242) else LuxuryGold.copy(alpha = 0.35f)
+    val bubbleShape = RoundedCornerShape(
+        topStart = 18.dp,
+        topEnd = 18.dp,
+        bottomStart = if (message.isUser) 18.dp else 4.dp,
+        bottomEnd = if (message.isUser) 4.dp else 18.dp
+    )
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -613,16 +689,9 @@ private fun ChatBubbleCard(
         Box(
             modifier = Modifier
                 .widthIn(max = 320.dp)
-                .clip(
-                    RoundedCornerShape(
-                        topStart = 18.dp,
-                        topEnd = 18.dp,
-                        bottomStart = if (message.isUser) 18.dp else 4.dp,
-                        bottomEnd = if (message.isUser) 4.dp else 18.dp
-                    )
-                )
+                .clip(bubbleShape)
                 .background(bgColor)
-                .border(1.dp, borderColor, RoundedCornerShape(18.dp))
+                .border(1.dp, borderColor, bubbleShape)
                 .padding(14.dp)
         ) {
             Column {
@@ -649,16 +718,24 @@ private fun ChatBubbleCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = voiceName,
-                        color = TextMuted,
+                        text = if (isCurrentlySpeaking) "Stop" else voiceName,
+                        color = if (isCurrentlySpeaking) LuxuryGold else TextMuted,
                         fontSize = 11.sp,
                         modifier = Modifier
                             .clickable { onSpeak() }
                             .padding(end = 4.dp)
                     )
                     Icon(
-                        Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = "Read Aloud with $voiceName",
+                        imageVector = if (isCurrentlySpeaking) {
+                            Icons.Default.Stop
+                        } else {
+                            Icons.AutoMirrored.Filled.VolumeUp
+                        },
+                        contentDescription = if (isCurrentlySpeaking) {
+                            "Stop audio"
+                        } else {
+                            "Read Aloud with $voiceName"
+                        },
                         tint = LuxuryGold,
                         modifier = Modifier
                             .size(18.dp)
@@ -677,4 +754,12 @@ private fun ChatBubbleCard(
             }
         }
     }
+}
+
+private const val WELCOME_MESSAGE_ID = "welcome"
+
+private tailrec fun Context.findLifecycleOwner(): LifecycleOwner? = when (this) {
+    is LifecycleOwner -> this
+    is ContextWrapper -> baseContext.findLifecycleOwner()
+    else -> null
 }
