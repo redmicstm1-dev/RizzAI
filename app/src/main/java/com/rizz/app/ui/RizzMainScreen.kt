@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,12 +27,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rizz.app.R
 import com.rizz.app.data.AiRepository
 import com.rizz.app.data.ChatMessage
+import com.rizz.app.data.RizzLanguage
 import com.rizz.app.data.RizzMood
+import com.rizz.app.data.RizzVoice
+import com.rizz.app.data.SupportedLanguages
 import com.rizz.app.service.SpeechManager
 import com.rizz.app.ui.theme.*
 import kotlinx.coroutines.launch
@@ -47,25 +53,28 @@ fun RizzMainScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val aiRepository = remember { AiRepository() }
-    val speechManager = remember { SpeechManager(context) }
+    val speechManager = remember { SpeechManager(context, aiRepository) }
     val listState = rememberLazyListState()
 
     var selectedMood by remember { mutableStateOf(RizzMood.AUTO) }
+    var selectedVoice by remember { mutableStateOf(RizzVoice.FLARE) }
+    var selectedLanguage by remember { mutableStateOf(SupportedLanguages.ALL.first()) }
     var inputText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
-    var selectedTargetLang by remember { mutableStateOf("Nigerian Pidgin") }
-    var showTranslateMenu by remember { mutableStateOf(false) }
+    var isSpeaking by remember { mutableStateOf(false) }
+    var showLanguageDialog by remember { mutableStateOf(false) }
+    var showVoiceDialog by remember { mutableStateOf(false) }
+    var langSearchQuery by remember { mutableStateOf("") }
 
     val messages = remember {
         mutableStateListOf(
             ChatMessage(
-                text = "Talk to me. Paste what they texted, tell me the vibe, or let me translate and read the room for you.",
+                text = "Talk to me. Paste what they texted, switch between 33 languages, or let Flare & Glow voice your next move.",
                 isUser = false
             )
         )
     }
 
-    // Handle text highlighted from WhatsApp / Instagram / Tinder via Android selection toolbar
     LaunchedEffect(incomingSharedText) {
         if (!incomingSharedText.isNullOrBlank()) {
             inputText = incomingSharedText
@@ -96,25 +105,150 @@ fun RizzMainScreen(
         }
     }
 
-    fun translateCurrentInput() {
+    fun translateCurrentInput(targetLang: RizzLanguage = selectedLanguage) {
         val raw = inputText.trim()
         if (raw.isEmpty() || isLoading) return
-        messages.add(ChatMessage(text = "Translate to $selectedTargetLang:\n\"$raw\"", isUser = true))
+        messages.add(
+            ChatMessage(
+                text = "Translate to ${targetLang.flag} ${targetLang.name}:\n\"$raw\"",
+                isUser = true
+            )
+        )
         inputText = ""
         isLoading = true
 
         scope.launch {
-            val result = aiRepository.translateText(raw, selectedTargetLang)
+            val result = aiRepository.translateText(raw, targetLang)
             isLoading = false
             messages.add(
                 ChatMessage(
                     text = result.getOrElse { "Couldn't translate right now." },
                     isUser = false,
-                    tag = selectedTargetLang
+                    tag = "${targetLang.flag} ${targetLang.name}"
                 )
             )
             listState.animateScrollToItem(messages.size - 1)
         }
+    }
+
+    if (showLanguageDialog) {
+        val filtered = SupportedLanguages.ALL.filter {
+            it.name.contains(langSearchQuery, ignoreCase = true)
+        }
+        AlertDialog(
+            onDismissRequest = { showLanguageDialog = false },
+            containerColor = SurfaceDark,
+            title = {
+                Text("Select Language (33)", color = LuxuryGold, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = langSearchQuery,
+                        onValueChange = { langSearchQuery = it },
+                        placeholder = { Text("Search Pidgin, French, Korean...", color = TextMuted) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = LuxuryGold,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LazyColumn(modifier = Modifier.height(300.dp)) {
+                        items(filtered) { lang ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedLanguage = lang
+                                        showLanguageDialog = false
+                                        langSearchQuery = ""
+                                        if (inputText.isNotBlank()) translateCurrentInput(lang)
+                                    }
+                                    .padding(vertical = 10.dp, horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(lang.flag, fontSize = 18.sp)
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    lang.name,
+                                    color = if (lang == selectedLanguage) LuxuryGold else TextPrimary,
+                                    fontWeight = if (lang == selectedLanguage) FontWeight.Bold else FontWeight.Normal,
+                                    fontSize = 15.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLanguageDialog = false }) {
+                    Text("Close", color = LuxuryGold)
+                }
+            }
+        )
+    }
+
+    if (showVoiceDialog) {
+        AlertDialog(
+            onDismissRequest = { showVoiceDialog = false },
+            containerColor = SurfaceDark,
+            title = {
+                Text("Voice Profile", color = LuxuryGold, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    RizzVoice.entries.forEach { voice ->
+                        val active = voice == selectedVoice
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) CardElevated else ObsidianBg)
+                                .border(
+                                    1.dp,
+                                    if (active) LuxuryGold else Color(0xFF282834),
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .clickable {
+                                    selectedVoice = voice
+                                    speechManager.activeVoice = voice
+                                    showVoiceDialog = false
+                                    speechManager.speak(
+                                        "Hey, this is ${voice.displayName}. Ready when you are.",
+                                        voice
+                                    ) {
+                                        isSpeaking = it
+                                    }
+                                }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.RecordVoiceOver,
+                                contentDescription = null,
+                                tint = if (active) LuxuryGold else TextMuted
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(voice.displayName, color = TextPrimary, fontWeight = FontWeight.Bold)
+                                Text(voice.subtitle, color = TextMuted, fontSize = 12.sp)
+                            }
+                            if (active) {
+                                Icon(Icons.Default.CheckCircle, null, tint = LuxuryGold)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showVoiceDialog = false }) {
+                    Text("Done", color = LuxuryGold)
+                }
+            }
+        )
     }
 
     Scaffold(
@@ -124,13 +258,12 @@ fun RizzMainScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = ObsidianBg),
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(LuxuryGold)
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                            contentDescription = "Melting Heart Logo",
+                            modifier = Modifier.size(34.dp)
                         )
-                        Spacer(Modifier.width(10.dp))
+                        Spacer(Modifier.width(8.dp))
                         Text(
                             "RIZZ",
                             fontWeight = FontWeight.ExtraBold,
@@ -141,24 +274,38 @@ fun RizzMainScreen(
                     }
                 },
                 actions = {
-                    // Floating Bubble Trigger Button
+                    OutlinedButton(
+                        onClick = { showVoiceDialog = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(end = 6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.GraphicEq,
+                            contentDescription = "Voice",
+                            tint = LuxuryGold,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(selectedVoice.displayName, color = TextPrimary, fontSize = 12.sp)
+                    }
+
                     FilledTonalButton(
                         onClick = onToggleFloatingBubble,
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = if (isBubbleRunning) LuxuryGold else CardElevated,
                             contentColor = if (isBubbleRunning) ObsidianBg else LuxuryGold
                         ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.padding(end = 12.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(end = 10.dp)
                     ) {
                         Icon(
-                            Icons.Default.BubbleChart,
+                            Icons.Default.Favorite,
                             contentDescription = "Floating Bubble",
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(14.dp)
                         )
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(4.dp))
                         Text(
-                            if (isBubbleRunning) "Bubble On" else "Float Bubble",
+                            if (isBubbleRunning) "Orb On" else "Float",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -172,7 +319,6 @@ fun RizzMainScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // Adaptive Mood / Vibe Selector Strip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -204,7 +350,6 @@ fun RizzMainScreen(
                 }
             }
 
-            // Conversation Feed
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -217,7 +362,10 @@ fun RizzMainScreen(
                 items(messages, key = { it.id }) { msg ->
                     ChatBubbleCard(
                         message = msg,
-                        onSpeak = { speechManager.speak(msg.text) },
+                        voiceName = selectedVoice.displayName,
+                        onSpeak = {
+                            speechManager.speak(msg.text, selectedVoice) { isSpeaking = it }
+                        },
                         onCopy = {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("Rizz", msg.text))
@@ -238,7 +386,6 @@ fun RizzMainScreen(
                 }
             }
 
-            // Quick Utility Strip: Paste Clipboard, Reply Copilot, Translate, Read Aloud
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -281,49 +428,41 @@ fun RizzMainScreen(
                     colors = AssistChipDefaults.assistChipColors(containerColor = SurfaceDark)
                 )
 
-                Box {
-                    AssistChip(
-                        onClick = {
-                            if (inputText.isNotBlank()) translateCurrentInput() else showTranslateMenu = true
-                        },
-                        label = { Text("Translate ($selectedTargetLang)", fontSize = 12.sp, color = TextPrimary) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Translate, null, tint = LuxuryGold, modifier = Modifier.size(15.dp))
-                        },
-                        colors = AssistChipDefaults.assistChipColors(containerColor = SurfaceDark)
-                    )
-                    DropdownMenu(
-                        expanded = showTranslateMenu,
-                        onDismissRequest = { showTranslateMenu = false }
-                    ) {
-                        listOf(
-                            "Nigerian Pidgin",
-                            "English",
-                            "French",
-                            "Spanish",
-                            "Yoruba",
-                            "Igbo",
-                            "Hausa",
-                            "Portuguese",
-                            "Arabic"
-                        ).forEach { lang ->
-                            DropdownMenuItem(
-                                text = { Text(lang) },
-                                onClick = {
-                                    selectedTargetLang = lang
-                                    showTranslateMenu = false
-                                    if (inputText.isNotBlank()) translateCurrentInput()
-                                }
-                            )
-                        }
-                    }
-                }
+                AssistChip(
+                    onClick = {
+                        if (inputText.isNotBlank()) translateCurrentInput() else showLanguageDialog = true
+                    },
+                    label = {
+                        Text("${selectedLanguage.flag} ${selectedLanguage.name}", fontSize = 12.sp, color = TextPrimary)
+                    },
+                    leadingIcon = {
+                        Icon(Icons.Default.Translate, null, tint = LuxuryGold, modifier = Modifier.size(15.dp))
+                    },
+                    colors = AssistChipDefaults.assistChipColors(containerColor = SurfaceDark)
+                )
+
+                AssistChip(
+                    onClick = { showLanguageDialog = true },
+                    label = { Text("33 Languages", fontSize = 12.sp, color = LuxuryGold) },
+                    colors = AssistChipDefaults.assistChipColors(containerColor = SurfaceDark)
+                )
 
                 AssistChip(
                     onClick = {
-                        if (inputText.isNotBlank()) speechManager.speak(inputText)
+                        if (isSpeaking) {
+                            speechManager.stop()
+                            isSpeaking = false
+                        } else if (inputText.isNotBlank()) {
+                            speechManager.speak(inputText, selectedVoice) { isSpeaking = it }
+                        }
                     },
-                    label = { Text("Read Input", fontSize = 12.sp, color = TextPrimary) },
+                    label = {
+                        Text(
+                            if (isSpeaking) "Stop Audio" else "Read (${selectedVoice.displayName})",
+                            fontSize = 12.sp,
+                            color = TextPrimary
+                        )
+                    },
                     leadingIcon = {
                         Icon(Icons.AutoMirrored.Filled.VolumeUp, null, tint = LuxuryGold, modifier = Modifier.size(15.dp))
                     },
@@ -331,7 +470,6 @@ fun RizzMainScreen(
                 )
             }
 
-            // Bottom Input Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -382,6 +520,7 @@ fun RizzMainScreen(
 @Composable
 private fun ChatBubbleCard(
     message: ChatMessage,
+    voiceName: String,
     onSpeak: () -> Unit,
     onCopy: () -> Unit
 ) {
@@ -431,9 +570,17 @@ private fun ChatBubbleCard(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Text(
+                        text = voiceName,
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .clickable { onSpeak() }
+                            .padding(end = 4.dp)
+                    )
                     Icon(
                         Icons.AutoMirrored.Filled.VolumeUp,
-                        contentDescription = "Read Aloud",
+                        contentDescription = "Read Aloud with $voiceName",
                         tint = LuxuryGold,
                         modifier = Modifier
                             .size(18.dp)
