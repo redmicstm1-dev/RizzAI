@@ -19,13 +19,17 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.rizz.app.R
 import com.rizz.app.data.AiRepository
 import com.rizz.app.data.ChatMessage
 import com.rizz.app.data.RizzMood
+import com.rizz.app.data.RizzVoice
+import com.rizz.app.data.SupportedLanguages
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,13 +48,15 @@ class FloatingBubbleService : Service() {
     private val aiRepository = AiRepository()
     private lateinit var speechManager: SpeechManager
     private var isExpanded = false
+    private var selectedLangIndex = 0
+    private var selectedVoice = RizzVoice.FLARE
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         startForegroundNotification()
-        speechManager = SpeechManager(this)
+        speechManager = SpeechManager(this, aiRepository)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
         setupBubbleView()
@@ -69,8 +75,8 @@ class FloatingBubbleService : Service() {
         }
         val notification = Notification.Builder(this, channelId)
             .setContentTitle("Rizz is active")
-            .setContentText("Tap your floating orb anytime for replies, translation & voice.")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentText("Tap your Melting Heart orb anytime for replies, translation & voice.")
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
             .build()
         startForeground(101, notification)
     }
@@ -82,20 +88,18 @@ class FloatingBubbleService : Service() {
             @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
 
     private fun setupBubbleView() {
-        val orb = TextView(this).apply {
-            text = "R"
-            textSize = 20f
-            setTextColor(Color.parseColor("#0B0B0E"))
-            gravity = Gravity.CENTER
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        val orb = ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher_foreground)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(8, 8, 8, 8)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#E5B85C")) // Warm Luxury Gold
-                setStroke(4, Color.parseColor("#18181F"))
+                setColor(Color.parseColor("#0A0A0E"))
+                setStroke(4, Color.parseColor("#E5B85C"))
             }
         }
 
-        val sizePx = (58 * resources.displayMetrics.density).toInt()
+        val sizePx = (62 * resources.displayMetrics.density).toInt()
         paramsBubble = WindowManager.LayoutParams(
             sizePx,
             sizePx,
@@ -149,12 +153,11 @@ class FloatingBubbleService : Service() {
             setPadding((16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt())
             background = GradientDrawable().apply {
                 cornerRadius = 24 * dp
-                setColor(Color.parseColor("#F2111116"))
+                setColor(Color.parseColor("#F5111116"))
                 setStroke(2, Color.parseColor("#E5B85C"))
             }
         }
 
-        // Header Row
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -166,17 +169,43 @@ class FloatingBubbleService : Service() {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+
+        lateinit var speakBtn: Button
+        val voicePill = TextView(this).apply {
+            text = "🎙️ ${selectedVoice.displayName}"
+            setTextColor(Color.parseColor("#0A0A0E"))
+            textSize = 11.5f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * dp
+                setColor(Color.parseColor("#E5B85C"))
+            }
+            setOnClickListener {
+                val voices = RizzVoice.entries
+                selectedVoice = voices[(voices.indexOf(selectedVoice) + 1) % voices.size]
+                speechManager.activeVoice = selectedVoice
+                text = "🎙️ ${selectedVoice.displayName}"
+                speakBtn.text = "🔊 ${selectedVoice.displayName}"
+                Toast.makeText(
+                    this@FloatingBubbleService,
+                    "Voice: ${selectedVoice.displayName} (${selectedVoice.subtitle})",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
         val closeBtn = TextView(this).apply {
             text = "✕"
             setTextColor(Color.WHITE)
             textSize = 16f
-            setPadding(16, 4, 8, 4)
+            setPadding(20, 4, 8, 4)
             setOnClickListener { toggleOverlayCard() }
         }
         header.addView(title)
+        header.addView(voicePill)
         header.addView(closeBtn)
 
-        // Input Box (Auto-fills from Clipboard)
         val inputBox = EditText(this).apply {
             hint = "Paste or edit copied message..."
             setHintTextColor(Color.parseColor("#7A7A8C"))
@@ -184,13 +213,16 @@ class FloatingBubbleService : Service() {
             textSize = 14f
             maxLines = 4
             setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (10 * dp).toInt() }
             background = GradientDrawable().apply {
                 cornerRadius = 14 * dp
                 setColor(Color.parseColor("#1C1C24"))
             }
         }
 
-        // Result Display
         val outputScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -198,20 +230,32 @@ class FloatingBubbleService : Service() {
             ).apply { topMargin = (10 * dp).toInt() }
         }
         val outputText = TextView(this).apply {
-            text = "Copy any chat text, tap Rizz, and own the conversation."
+            text = "Copy any chat text, tap Rizz, or cycle through 33 languages & voices."
             setTextColor(Color.parseColor("#EAEAF0"))
             textSize = 13.5f
             setLineSpacing(6f, 1.1f)
         }
         outputScroll.addView(outputText)
 
-        // Action Buttons Row
+        val langCycleBtn = TextView(this).apply {
+            val currentLang = SupportedLanguages.ALL[selectedLangIndex]
+            text = "🌍 Target Language: ${currentLang.flag} ${currentLang.name} (Tap to switch)"
+            setTextColor(Color.parseColor("#E5B85C"))
+            textSize = 12f
+            setPadding(0, (8 * dp).toInt(), 0, (4 * dp).toInt())
+            setOnClickListener {
+                selectedLangIndex = (selectedLangIndex + 1) % SupportedLanguages.ALL.size
+                val nextLang = SupportedLanguages.ALL[selectedLangIndex]
+                text = "🌍 Target Language: ${nextLang.flag} ${nextLang.name} (Tap to switch)"
+            }
+        }
+
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = (10 * dp).toInt() }
+            ).apply { topMargin = (8 * dp).toInt() }
         }
 
         fun makeActionButton(label: String, bgHex: String, textHex: String, onClick: () -> Unit): Button {
@@ -234,7 +278,7 @@ class FloatingBubbleService : Service() {
         val rizzBtn = makeActionButton("🔥 Rizz", "#E5B85C", "#0B0B0E") {
             val query = inputBox.text.toString().trim()
             if (query.isNotEmpty()) {
-                outputText.text = "Cooking..."
+                outputText.text = "Reading the room..."
                 serviceScope.launch {
                     val res = aiRepository.generateRizz(
                         listOf(ChatMessage(text = "They said: \"$query\" — give me 3 killer replies.", isUser = true)),
@@ -245,20 +289,22 @@ class FloatingBubbleService : Service() {
             }
         }
 
-        val translateBtn = makeActionButton("🌍 Pidgin/EN", "#23232E", "#FFFFFF") {
+        val translateBtn = makeActionButton("🌍 Translate", "#23232E", "#FFFFFF") {
             val query = inputBox.text.toString().trim()
             if (query.isNotEmpty()) {
-                outputText.text = "Translating..."
+                val targetLang = SupportedLanguages.ALL[selectedLangIndex]
+                outputText.text = "Translating to ${targetLang.name}..."
                 serviceScope.launch {
-                    val res = aiRepository.translateText(query, "Natural English & Nigerian Pidgin")
+                    val res = aiRepository.translateText(query, targetLang)
                     outputText.text = res.getOrElse { it.message ?: "Error" }
                 }
             }
         }
 
-        val speakBtn = makeActionButton("🔊 Read", "#23232E", "#FFFFFF") {
+        speakBtn = makeActionButton("🔊 ${selectedVoice.displayName}", "#23232E", "#FFFFFF") {
             val target = if (outputText.text.startsWith("Copy any")) inputBox.text.toString() else outputText.text.toString()
-            speechManager.speak(target)
+            Toast.makeText(this, "Speaking with ${selectedVoice.displayName}...", Toast.LENGTH_SHORT).show()
+            speechManager.speak(target, selectedVoice)
         }
 
         val copyBtn = makeActionButton("📋 Copy", "#23232E", "#E5B85C") {
@@ -275,6 +321,7 @@ class FloatingBubbleService : Service() {
         container.addView(header)
         container.addView(inputBox)
         container.addView(outputScroll)
+        container.addView(langCycleBtn)
         container.addView(btnRow)
 
         container.tag = inputBox
@@ -297,7 +344,6 @@ class FloatingBubbleService : Service() {
             windowManager.removeView(overlayCardView)
             isExpanded = false
         } else {
-            // Auto-pull latest copied text from Android Clipboard
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val copied = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
             (overlayCardView.tag as? EditText)?.setText(copied)
