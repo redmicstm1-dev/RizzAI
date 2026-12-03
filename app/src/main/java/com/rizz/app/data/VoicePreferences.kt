@@ -1,40 +1,44 @@
 package com.rizz.app.data
 
 import android.content.Context
+import android.content.SharedPreferences
 
 object VoicePreferences {
     private const val PREFS_NAME = "rizz_persistent_prefs"
     private const val KEY_VOICE_NAME = "selected_rizz_voice"
     private const val KEY_LANGUAGE_NAME = "selected_rizz_language"
 
+    private fun prefs(context: Context): SharedPreferences {
+        return context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     fun getSavedVoice(context: Context): RizzVoice {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_VOICE_NAME, RizzVoice.FLARE.name)
-        return try {
-            RizzVoice.valueOf(saved ?: RizzVoice.FLARE.name)
-        } catch (_: Exception) {
-            RizzVoice.FLARE
-        }
+        val savedName = prefs(context).getString(KEY_VOICE_NAME, null)
+        if (savedName.isNullOrBlank()) return RizzVoice.FLARE
+        return enumValues<RizzVoice>().firstOrNull {
+            it.name.equals(savedName, ignoreCase = true)
+        } ?: RizzVoice.FLARE
     }
 
     fun saveVoice(context: Context, voice: RizzVoice) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs(context)
             .edit()
             .putString(KEY_VOICE_NAME, voice.name)
             .apply()
     }
 
     fun getSavedLanguage(context: Context): RizzLanguage {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedName = prefs.getString(KEY_LANGUAGE_NAME, null)
-        return SupportedLanguages.ALL.firstOrNull { it.name == savedName }
-            ?: SupportedLanguages.ALL.first()
+        val savedName = prefs(context).getString(KEY_LANGUAGE_NAME, null)
+        if (savedName.isNullOrBlank()) {
+            return SupportedLanguages.ALL.first()
+        }
+        return SupportedLanguages.ALL.firstOrNull {
+            it.name.equals(savedName, ignoreCase = true)
+        } ?: SupportedLanguages.ALL.first()
     }
 
     fun saveLanguage(context: Context, language: RizzLanguage) {
-        context.applicationContext
-            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs(context)
             .edit()
             .putString(KEY_LANGUAGE_NAME, language.name)
             .apply()
