@@ -1,4 +1,4 @@
-lpackage com.rizz.app.service
+package com.rizz.app.service
 
 import android.app.Notification
 import android.app.NotificationChannel
