@@ -38,6 +38,7 @@ import com.rizz.app.data.RizzLanguage
 import com.rizz.app.data.RizzMood
 import com.rizz.app.data.RizzVoice
 import com.rizz.app.data.SupportedLanguages
+import com.rizz.app.data.VoicePreferences
 import com.rizz.app.service.SpeechManager
 import com.rizz.app.ui.theme.*
 import kotlinx.coroutines.launch
@@ -57,8 +58,8 @@ fun RizzMainScreen(
     val listState = rememberLazyListState()
 
     var selectedMood by remember { mutableStateOf(RizzMood.AUTO) }
-    var selectedVoice by remember { mutableStateOf(RizzVoice.FLARE) }
-    var selectedLanguage by remember { mutableStateOf(SupportedLanguages.ALL.first()) }
+    var selectedVoice by remember { mutableStateOf(VoicePreferences.getSavedVoice(context)) }
+    var selectedLanguage by remember { mutableStateOf(VoicePreferences.getSavedLanguage(context)) }
     var inputText by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
     var isSpeaking by remember { mutableStateOf(false) }
@@ -73,6 +74,10 @@ fun RizzMainScreen(
                 isUser = false
             )
         )
+    }
+
+    LaunchedEffect(selectedVoice) {
+        speechManager.setVoice(selectedVoice)
     }
 
     LaunchedEffect(incomingSharedText) {
@@ -99,7 +104,7 @@ fun RizzMainScreen(
             listState.animateScrollToItem(messages.size - 1)
             val result = aiRepository.generateRizz(messages.toList(), selectedMood)
             isLoading = false
-            val reply = result.getOrElse { "Signal dropped—try again in a second." }
+            val reply = result.getOrElse { it.message ?: "Signal dropped—try again in a second." }
             messages.add(ChatMessage(text = reply, isUser = false))
             listState.animateScrollToItem(messages.size - 1)
         }
@@ -122,7 +127,7 @@ fun RizzMainScreen(
             isLoading = false
             messages.add(
                 ChatMessage(
-                    text = result.getOrElse { "Couldn't translate right now." },
+                    text = result.getOrElse { it.message ?: "Couldn't translate right now." },
                     isUser = false,
                     tag = "${targetLang.flag} ${targetLang.name}"
                 )
@@ -163,6 +168,7 @@ fun RizzMainScreen(
                                     .fillMaxWidth()
                                     .clickable {
                                         selectedLanguage = lang
+                                        VoicePreferences.saveLanguage(context, lang)
                                         showLanguageDialog = false
                                         langSearchQuery = ""
                                         if (inputText.isNotBlank()) translateCurrentInput(lang)
@@ -196,7 +202,7 @@ fun RizzMainScreen(
             onDismissRequest = { showVoiceDialog = false },
             containerColor = SurfaceDark,
             title = {
-                Text("Voice Profile", color = LuxuryGold, fontWeight = FontWeight.Bold)
+                Text("Voice Profile (Locked)", color = LuxuryGold, fontWeight = FontWeight.Bold)
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -214,10 +220,10 @@ fun RizzMainScreen(
                                 )
                                 .clickable {
                                     selectedVoice = voice
-                                    speechManager.activeVoice = voice
+                                    speechManager.setVoice(voice)
                                     showVoiceDialog = false
                                     speechManager.speak(
-                                        "Hey, this is ${voice.displayName}. Ready when you are.",
+                                        "Hey, this is ${voice.displayName}. Locked in and ready.",
                                         voice
                                     ) {
                                         isSpeaking = it
