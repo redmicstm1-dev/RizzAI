@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle Gold Halo Ring -->
+    <path
+        android:pathData="M54,18 A36,36 0 1,1 53.99,18 Z"
+        android:strokeColor="#4DE5B85C"
+        android:strokeWidth="1.2" />
+
+    <!-- Main Melting Heart Body -->
+    <path android:pathData="M54,37.5 C49.5,31.2 39.2,30.5 34.2,36.8 C29.5,42.7 30.8,51.4 36.8,56.8 C40.5,60.1 42.2,63.2 42.2,67.5 C42.2,69.6 43.8,71.0 45.5,71.0 C47.3,71.0 48.6,69.4 48.6,67.0 C48.6,64.2 50.4,63.5 51.6,65.8 C52.4,67.3 52.3,73.5 52.3,76.8 C52.3,79.1 53.8,80.6 55.6,80.6 C57.4,80.6 58.9,79.1 58.9,76.8 C58.9,72.4 58.8,65.5 60.5,63.5 C61.9,61.9 63.6,63.0 63.6,65.6 C63.6,67.5 64.9,68.8 66.5,68.8 C68.1,68.8 69.4,67.4 69.4,65.4 C69.4,61.6 70.6,58.8 73.2,56.2 C78.4,50.8 79.1,42.3 74.2,36.6 C69.0,30.5 58.5,31.2 54,37.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="34"
+                android:startY="32"
+                android:endX="72"
+                android:endY="80"
+                android:type="linear">
+                <item android:color="#FF3355" android:offset="0.0" />
+                <item android:color="#D91E36" android:offset="0.58" />
+                <item android:color="#E5B85C" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Detached Molten Drop Below Heart -->
+    <path android:pathData="M55.6,83.2 C55.6,83.2 53.1,86.6 53.1,88.4 C53.1,89.8 54.2,90.9 55.6,90.9 C57.0,90.9 58.1,89.8 58.1,88.4 C58.1,86.6 55.6,83.2 55.6,83.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="53"
+                android:startY="83"
+                android:endX="58"
+                android:endY="91"
+                android:type="linear">
+                <item android:color="#F7CE76" android:offset="0.0" />
+                <item android:color="#C98A24" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Glossy Specular Highlight on Left Lobe -->
+    <path
+        android:pathData="M37.5,41.5 C38.8,37.8 42.6,36.2 46.0,37.2"
+        android:strokeColor="#B3FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.3" />
+</vector>
