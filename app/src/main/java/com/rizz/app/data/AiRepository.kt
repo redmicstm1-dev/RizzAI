@@ -67,32 +67,50 @@ enum class RizzVoice(
 class AiRepository {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private val geminiModels = listOf(
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-2.5-flash-lite"
+    )
 
     suspend fun generateRizz(
         history: List<ChatMessage>,
         mood: RizzMood
     ): Result<String> = withContext(Dispatchers.IO) {
         val systemPrompt = RizzPersonaEngine.buildSystemPrompt(mood)
+        val boundedHistory = history.takeLast(6).map { msg ->
+            msg.copy(
+                text = if (msg.text.length > 1800) {
+                    msg.text.take(1800) + "..."
+                } else {
+                    msg.text
+                }
+            )
+        }
+
+        var lastError = "No active AI key configured in GitHub Secrets."
 
         if (BuildConfig.GEMINI_API_KEY.isNotBlank()) {
-            val geminiResult = callGeminiText("gemini-2.5-flash", systemPrompt, history)
-            if (geminiResult.isSuccess) return@withContext geminiResult
-
-            val fallbackGemini = callGeminiText("gemini-2.5-flash-lite", systemPrompt, history)
-            if (fallbackGemini.isSuccess) return@withContext fallbackGemini
+            for (model in geminiModels) {
+                val res = callGeminiText(model, systemPrompt, boundedHistory)
+                if (res.isSuccess) return@withContext res
+                lastError = res.exceptionOrNull()?.message ?: lastError
+            }
         }
 
         if (BuildConfig.GROQ_API_KEY.isNotBlank()) {
-            val groqResult = callGroq(systemPrompt, history)
+            val groqResult = callGroq(systemPrompt, boundedHistory)
             if (groqResult.isSuccess) return@withContext groqResult
+            lastError = groqResult.exceptionOrNull()?.message ?: lastError
         }
 
-        Result.failure(Exception("Signal busy—check your connection or API secret."))
+        Result.failure(Exception("Signal dropped ($lastError). Tap again to retry."))
     }
 
     suspend fun translateText(
@@ -109,17 +127,23 @@ class AiRepository {
             - Output ONLY the translated text—no explanations or quotes.
         """.trimIndent()
 
-        val singleMessage = listOf(ChatMessage(text = text, isUser = true))
+        val boundedInput = if (text.length > 2200) text.take(2200) else text
+        val singleMessage = listOf(ChatMessage(text = boundedInput, isUser = true))
 
+        var lastError = "Translation unavailable."
         if (BuildConfig.GEMINI_API_KEY.isNotBlank()) {
-            val res = callGeminiText("gemini-2.5-flash", systemPrompt, singleMessage)
-            if (res.isSuccess) return@withContext res
+            for (model in geminiModels) {
+                val res = callGeminiText(model, systemPrompt, singleMessage)
+                if (res.isSuccess) return@withContext res
+                lastError = res.exceptionOrNull()?.message ?: lastError
+            }
         }
         if (BuildConfig.GROQ_API_KEY.isNotBlank()) {
             val res = callGroq(systemPrompt, singleMessage)
             if (res.isSuccess) return@withContext res
+            lastError = res.exceptionOrNull()?.message ?: lastError
         }
-        Result.failure(Exception("Translation unavailable right now."))
+        Result.failure(Exception("Translation dropped ($lastError)."))
     }
 
     suspend fun synthesizeGeminiSpeech(
@@ -234,7 +258,7 @@ class AiRepository {
     ): Result<String> {
         return try {
             val contents = JSONArray()
-            history.takeLast(12).forEach { msg ->
+            history.forEach { msg ->
                 contents.put(
                     JSONObject().apply {
                         put("role", if (msg.isUser) "user" else "model")
@@ -249,8 +273,8 @@ class AiRepository {
                 })
                 put("contents", contents)
                 put("generationConfig", JSONObject().apply {
-                    put("temperature", 0.88)
-                    put("maxOutputTokens", 750)
+                    put("temperature", 0.85)
+                    put("maxOutputTokens", 900)
                 })
             }
 
@@ -262,15 +286,20 @@ class AiRepository {
 
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) return Result.failure(Exception("Gemini HTTP ${response.code}"))
+                if (!response.isSuccessful) return Result.failure(Exception("$model HTTP ${response.code}"))
                 val json = JSONObject(body)
-                val reply = json.getJSONArray("candidates")
-                    .getJSONObject(0)
-                    .getJSONObject("content")
-                    .getJSONArray("parts")
-                    .getJSONObject(0)
-                    .getString("text")
-                Result.success(reply.trim())
+                val candidates = json.optJSONArray("candidates")
+                if (candidates == null || candidates.length() == 0) {
+                    return Result.failure(Exception("$model empty candidate"))
+                }
+                val parts = candidates.getJSONObject(0)
+                    .optJSONObject("content")
+                    ?.optJSONArray("parts")
+                val reply = parts?.optJSONObject(0)?.optString("text")?.trim().orEmpty()
+                if (reply.isEmpty()) {
+                    return Result.failure(Exception("$model blank text"))
+                }
+                Result.success(reply)
             }
         } catch (e: Exception) {
             Result.failure(e)
@@ -284,7 +313,7 @@ class AiRepository {
                     put("role", "system")
                     put("content", systemPrompt)
                 })
-                history.takeLast(12).forEach { msg ->
+                history.forEach { msg ->
                     put(JSONObject().apply {
                         put("role", if (msg.isUser) "user" else "assistant")
                         put("content", msg.text)
@@ -296,7 +325,7 @@ class AiRepository {
                 put("model", "llama-3.3-70b-versatile")
                 put("messages", messages)
                 put("temperature", 0.85)
-                put("max_tokens", 750)
+                put("max_tokens", 900)
             }
 
             val request = Request.Builder()
@@ -313,7 +342,9 @@ class AiRepository {
                     .getJSONObject(0)
                     .getJSONObject("message")
                     .getString("content")
-                Result.success(reply.trim())
+                    .trim()
+                if (reply.isEmpty()) return Result.failure(Exception("Groq blank text"))
+                Result.success(reply)
             }
         } catch (e: Exception) {
             Result.failure(e)
