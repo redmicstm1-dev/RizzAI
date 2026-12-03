@@ -3,6 +3,8 @@ package com.rizz.app.data
 import android.util.Base64
 import com.rizz.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -31,35 +33,40 @@ enum class RizzVoice(
     val displayName: String,
     val subtitle: String,
     val geminiVoiceName: String,
+    val stylePrompt: String,
     val fallbackPitch: Float,
     val fallbackRate: Float
 ) {
     FLARE(
         displayName = "Flare",
         subtitle = "Bold • Warm • Magnetic",
-        geminiVoiceName = "Orus",
-        fallbackPitch = 0.92f,
-        fallbackRate = 0.96f
+        geminiVoiceName = "Leda",
+        stylePrompt = "Warm, confident, natural conversational rhythm with a subtle smile and effortless charm",
+        fallbackPitch = 0.96f,
+        fallbackRate = 0.98f
     ),
     GLOW(
         displayName = "Glow",
         subtitle = "Velvet • Radiant • Intimate",
-        geminiVoiceName = "Aoede",
-        fallbackPitch = 1.04f,
+        geminiVoiceName = "Sulafat",
+        stylePrompt = "Velvet, warm, unhurried, intimate close-mic conversational delivery",
+        fallbackPitch = 1.02f,
         fallbackRate = 0.95f
     ),
     MIDNIGHT(
         displayName = "Midnight",
         subtitle = "Deep • Calm • Commanding",
-        geminiVoiceName = "Charon",
-        fallbackPitch = 0.84f,
+        geminiVoiceName = "Algieba",
+        stylePrompt = "Deep, calm, unhurried, low-key confident late-night conversational warmth",
+        fallbackPitch = 0.86f,
         fallbackRate = 0.93f
     ),
     SILK(
         displayName = "Silk",
         subtitle = "Soft • Breathy • Seductive",
-        geminiVoiceName = "Enceladus",
-        fallbackPitch = 0.90f,
+        geminiVoiceName = "Achernar",
+        stylePrompt = "Soft, gentle, slightly breathy, relaxed and intimate conversational tone",
+        fallbackPitch = 0.92f,
         fallbackRate = 0.94f
     )
 }
@@ -69,27 +76,25 @@ class AiRepository {
     private val client = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private val geminiTextModels = listOf(
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash"
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-2.5-flash-lite"
     )
 
     private val geminiTtsModels = listOf(
-        "gemini-2.5-flash-tts",
-        "gemini-2.5-flash-preview-tts",
-        "gemini-2.5-flash-lite-preview-tts"
+        "gemini-3.8-flash-tts",
+        "gemini-3.8-flash-lite-tts"
     )
 
     private val groqModels = listOf(
-        "llama-3.1-8b-instant",
         "openai/gpt-oss-20b",
-        "openai/gpt-oss-120b",
-        "llama-3.3-70b-versatile"
+        "openai/gpt-oss-120b"
     )
 
     suspend fun generateRizz(
@@ -106,14 +111,21 @@ class AiRepository {
             - Write one sharp, natural message ready to send immediately.
         """.trimIndent()
 
-        val boundedHistory = history.takeLast(6).map { msg ->
-            msg.copy(
-                text = if (msg.text.length > 1800) {
-                    msg.text.take(1800) + "..."
-                } else {
-                    msg.text
-                }
-            )
+        val boundedHistory = history
+            .takeLast(6)
+            .dropWhile { !it.isUser }
+            .map { msg ->
+                msg.copy(
+                    text = if (msg.text.length > 1800) {
+                        msg.text.take(1800) + "..."
+                    } else {
+                        msg.text
+                    }
+                )
+            }
+
+        if (boundedHistory.isEmpty()) {
+            return@withContext Result.failure(Exception("No user message to respond to."))
         }
 
         val errors = mutableListOf<String>()
@@ -121,7 +133,9 @@ class AiRepository {
         if (BuildConfig.GEMINI_API_KEY.isNotBlank()) {
             for (model in geminiTextModels) {
                 val res = callGeminiText(model, systemPrompt, boundedHistory)
-                if (res.isSuccess) return@withContext Result.success(singleResponseOnly(res.getOrThrow()))
+                if (res.isSuccess) {
+                    return@withContext Result.success(singleResponseOnly(res.getOrThrow()))
+                }
                 errors.add(res.exceptionOrNull()?.message ?: "$model failed")
             }
         } else {
@@ -131,26 +145,45 @@ class AiRepository {
         if (BuildConfig.GROQ_API_KEY.isNotBlank()) {
             for (model in groqModels) {
                 val groqResult = callGroq(model, systemPrompt, boundedHistory)
-                if (groqResult.isSuccess) return@withContext Result.success(singleResponseOnly(groqResult.getOrThrow()))
+                if (groqResult.isSuccess) {
+                    return@withContext Result.success(singleResponseOnly(groqResult.getOrThrow()))
+                }
                 errors.add(groqResult.exceptionOrNull()?.message ?: "$model failed")
             }
+        } else {
+            errors.add("GROQ_API_KEY missing")
         }
 
         Result.failure(Exception("Signal dropped (${errors.joinToString(" | ")}). Tap again to retry."))
     }
 
     private fun singleResponseOnly(raw: String): String {
-        val trimmed = raw.trim()
-        val firstBlock = trimmed.split(Regex("\\n\\s*\\n")).firstOrNull()?.trim().orEmpty()
-        return firstBlock.ifEmpty { trimmed }
+        var cleaned = raw.trim()
+            .replace(Regex("^(Here(?:'s| is)[^:\\n]*:\\s*\\n+)", RegexOption.IGNORE_CASE), "")
             .replace(Regex("^(Option\\s*1[:.-]?|1\\.\\s*|Reply[:.-]?\\s*)", RegexOption.IGNORE_CASE), "")
             .trim()
+
+        val optionSplit = Regex("\\n+(?:Option\\s*2[:.-]?|2\\.\\s)", RegexOption.IGNORE_CASE)
+        cleaned = cleaned.split(optionSplit).firstOrNull()?.trim().orEmpty()
+
+        if (cleaned.length >= 2 &&
+            ((cleaned.startsWith("\"") && cleaned.endsWith("\"")) ||
+                (cleaned.startsWith("“") && cleaned.endsWith("”")))
+        ) {
+            cleaned = cleaned.substring(1, cleaned.length - 1).trim()
+        }
+
+        return cleaned.ifEmpty { raw.trim() }
     }
 
     suspend fun translateText(
         text: String,
         language: RizzLanguage
     ): Result<String> = withContext(Dispatchers.IO) {
+        if (text.isBlank()) {
+            return@withContext Result.failure(Exception("Nothing to translate."))
+        }
+
         val systemPrompt = """
             You are Rizz's cultural and emotional translator.
             Translate the user's text into ${language.name}.
@@ -171,6 +204,8 @@ class AiRepository {
                 if (res.isSuccess) return@withContext res
                 errors.add(res.exceptionOrNull()?.message ?: "$model failed")
             }
+        } else {
+            errors.add("GEMINI_API_KEY missing")
         }
 
         if (BuildConfig.GROQ_API_KEY.isNotBlank()) {
@@ -179,6 +214,8 @@ class AiRepository {
                 if (res.isSuccess) return@withContext res
                 errors.add(res.exceptionOrNull()?.message ?: "$model failed")
             }
+        } else {
+            errors.add("GROQ_API_KEY missing")
         }
 
         Result.failure(Exception("Translation dropped (${errors.joinToString(" | ")})."))
@@ -188,19 +225,24 @@ class AiRepository {
         receivedMessage: String,
         generatedResponse: String,
         language: RizzLanguage
-    ): Result<DualTranslation> = withContext(Dispatchers.IO) {
-        val translatedIn = translateText(receivedMessage, language)
+    ): Result<DualTranslation> = coroutineScope {
+        val inDeferred = async { translateText(receivedMessage, language) }
+        val outDeferred = async { translateText(generatedResponse, language) }
+
+        val translatedIn = inDeferred.await()
         if (translatedIn.isFailure) {
-            return@withContext Result.failure(
+            return@coroutineScope Result.failure(
                 translatedIn.exceptionOrNull() ?: Exception("Input translation failed")
             )
         }
-        val translatedOut = translateText(generatedResponse, language)
+
+        val translatedOut = outDeferred.await()
         if (translatedOut.isFailure) {
-            return@withContext Result.failure(
+            return@coroutineScope Result.failure(
                 translatedOut.exceptionOrNull() ?: Exception("Output translation failed")
             )
         }
+
         Result.success(
             DualTranslation(
                 translatedInput = translatedIn.getOrThrow(),
@@ -220,7 +262,7 @@ class AiRepository {
         val cleanText = text
             .replace(Regex("[*#`_]"), "")
             .replace(Regex("\\[.*?]"), "")
-            .replace(Regex("[💜🌹🔥✨🎙️🔊🌍📋]"), "")
+            .replace(Regex("[\\p{So}\\p{Cn}\\uFE0F\\u200D]"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
             .take(800)
@@ -239,7 +281,18 @@ class AiRepository {
                         JSONArray().put(
                             JSONObject().apply {
                                 put("role", "user")
-                                put("parts", JSONArray().put(JSONObject().put("text", cleanText)))
+                                put(
+                                    "parts",
+                                    JSONArray().put(
+                                        JSONObject().apply {
+                                            put("text", cleanText)
+                                            put(
+                                                "speechMetadata",
+                                                JSONObject().put("style", voice.stylePrompt)
+                                            )
+                                        }
+                                    )
+                                )
                             }
                         )
                     )
@@ -253,12 +306,7 @@ class AiRepository {
                                     put(
                                         "voiceConfig",
                                         JSONObject().apply {
-                                            put(
-                                                "prebuiltVoiceConfig",
-                                                JSONObject().apply {
-                                                    put("voiceName", voice.geminiVoiceName)
-                                                }
-                                            )
+                                            put("voice", voice.geminiVoiceName)
                                         }
                                     )
                                 }
@@ -268,26 +316,36 @@ class AiRepository {
                 }
 
                 val url =
-                    "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${BuildConfig.GEMINI_API_KEY}"
+                    "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
                 val request = Request.Builder()
                     .url(url)
+                    .addHeader("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
                     .post(payload.toString().toRequestBody(jsonMedia))
                     .build()
 
                 client.newCall(request).execute().use { response ->
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
-                        lastError = "$model HTTP ${response.code}"
+                        lastError = "$model HTTP ${response.code}: ${extractApiError(body)}"
                         return@use
                     }
 
                     val json = JSONObject(body)
-                    val inlineData = json.optJSONArray("candidates")
+                    val parts = json.optJSONArray("candidates")
                         ?.optJSONObject(0)
                         ?.optJSONObject("content")
                         ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("inlineData")
+
+                    var inlineData: JSONObject? = null
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val candidate = parts.optJSONObject(i)?.optJSONObject("inlineData")
+                            if (candidate != null) {
+                                inlineData = candidate
+                                break
+                            }
+                        }
+                    }
 
                     if (inlineData == null) {
                         lastError = "$model missing audio part"
@@ -307,15 +365,25 @@ class AiRepository {
                         return@use
                     }
 
-                    val hasRiffHeader = rawBytes[0] == 'R'.code.toByte() &&
+                    val isWav = rawBytes.size >= 12 &&
+                        rawBytes[0] == 'R'.code.toByte() &&
                         rawBytes[1] == 'I'.code.toByte() &&
                         rawBytes[2] == 'F'.code.toByte() &&
-                        rawBytes[3] == 'F'.code.toByte()
+                        rawBytes[3] == 'F'.code.toByte() &&
+                        rawBytes[8] == 'W'.code.toByte() &&
+                        rawBytes[9] == 'A'.code.toByte() &&
+                        rawBytes[10] == 'V'.code.toByte() &&
+                        rawBytes[11] == 'E'.code.toByte()
 
-                    val pcmBytes = if (hasRiffHeader && rawBytes.size > 44) {
-                        rawBytes.copyOfRange(44, rawBytes.size)
-                    } else {
-                        rawBytes
+                    if (isWav) {
+                        return@withContext Result.success(rawBytes)
+                    }
+
+                    val isRawPcm = mimeType.contains("L16", ignoreCase = true) ||
+                        mimeType.contains("pcm", ignoreCase = true)
+
+                    if (!isRawPcm) {
+                        return@withContext Result.success(rawBytes)
                     }
 
                     val sampleRate = Regex("rate=(\\d+)")
@@ -323,7 +391,7 @@ class AiRepository {
                         ?: 24000
 
                     val wavBytes = pcmToWav(
-                        pcmData = pcmBytes,
+                        pcmData = rawBytes,
                         sampleRate = sampleRate,
                         channels = 1,
                         bitsPerSample = 16
@@ -398,35 +466,61 @@ class AiRepository {
                 put(
                     "generationConfig",
                     JSONObject().apply {
-                        put("temperature", 0.85)
                         put("maxOutputTokens", 900)
+                        if (model.startsWith("gemini-2.")) {
+                            put("temperature", 0.85)
+                        }
                     }
                 )
             }
 
             val url =
-                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${BuildConfig.GEMINI_API_KEY}"
+                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent"
             val request = Request.Builder()
                 .url(url)
+                .addHeader("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
                 .post(payload.toString().toRequestBody(jsonMedia))
                 .build()
 
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    return Result.failure(Exception("$model HTTP ${response.code}"))
+                    return Result.failure(
+                        Exception("$model HTTP ${response.code}: ${extractApiError(body)}")
+                    )
                 }
+
                 val json = JSONObject(body)
                 val candidates = json.optJSONArray("candidates")
                 if (candidates == null || candidates.length() == 0) {
-                    return Result.failure(Exception("$model empty candidate"))
+                    val blockReason = json.optJSONObject("promptFeedback")?.optString("blockReason")
+                    return Result.failure(
+                        Exception(
+                            "$model empty candidate" +
+                                if (!blockReason.isNullOrBlank()) " ($blockReason)" else ""
+                        )
+                    )
                 }
-                val parts = candidates.getJSONObject(0)
-                    .optJSONObject("content")
-                    ?.optJSONArray("parts")
-                val reply = parts?.optJSONObject(0)?.optString("text")?.trim().orEmpty()
+
+                val firstCandidate = candidates.getJSONObject(0)
+                val parts = firstCandidate.optJSONObject("content")?.optJSONArray("parts")
+                val replyBuilder = StringBuilder()
+
+                if (parts != null) {
+                    for (i in 0 until parts.length()) {
+                        val part = parts.optJSONObject(i) ?: continue
+                        if (part.optBoolean("thought", false)) continue
+                        val partText = part.optString("text", "")
+                        if (partText.isNotEmpty()) {
+                            replyBuilder.append(partText)
+                        }
+                    }
+                }
+
+                val reply = replyBuilder.toString().trim()
                 if (reply.isEmpty()) {
-                    return Result.failure(Exception("$model blank text"))
+                    val finishReason = firstCandidate.optString("finishReason", "UNKNOWN")
+                    return Result.failure(Exception("$model blank text ($finishReason)"))
                 }
                 Result.success(reply)
             }
@@ -462,7 +556,10 @@ class AiRepository {
                 put("model", model)
                 put("messages", messages)
                 put("temperature", 0.85)
-                put("max_tokens", 900)
+                put("max_tokens", 1200)
+                if (model.startsWith("openai/gpt-oss")) {
+                    put("reasoning_effort", "low")
+                }
             }
 
             val request = Request.Builder()
@@ -474,7 +571,9 @@ class AiRepository {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    return Result.failure(Exception("Groq($model) HTTP ${response.code}"))
+                    return Result.failure(
+                        Exception("Groq($model) HTTP ${response.code}: ${extractApiError(body)}")
+                    )
                 }
                 val reply = JSONObject(body)
                     .optJSONArray("choices")
@@ -490,6 +589,18 @@ class AiRepository {
             }
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    private fun extractApiError(body: String): String {
+        if (body.isBlank()) return "Empty error body"
+        return try {
+            val json = JSONObject(body)
+            json.optJSONObject("error")?.optString("message")
+                ?.takeIf { it.isNotBlank() }
+                ?: body.take(180)
+        } catch (_: Exception) {
+            body.take(180)
         }
     }
 }
